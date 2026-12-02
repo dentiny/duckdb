@@ -54,10 +54,9 @@ bool RowNumberRewriter::CanOptimize(LogicalOperator &op) {
 		return false;
 	}
 
-	// cannot rewrite if there are table filters pushed into the scan
-	// the virtual row_number column counts absolute row positions in storage,
-	// which does not match row_number() over() when rows are filtered out
-	if (get.table_filters.HasFilters()) {
+	// cannot rewrite if there are table filters, dynamic filters or a sample pushed into the scan
+	// row numbers are reserved per scan assignment before filtering/sampling, leaving gaps if rows are dropped
+	if (get.table_filters.HasFilters() || get.dynamic_filters || get.extra_info.sample_options) {
 		return false;
 	}
 

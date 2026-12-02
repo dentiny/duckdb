@@ -238,6 +238,16 @@ zeta	3
 statement ok
 COMMIT;
 
+# row_number should not be rewritten when a sample is pushed into the scan
+statement ok
+CREATE OR REPLACE TABLE sample_test AS SELECT range AS i FROM range(200000);
+
+query I
+SELECT count(*) > 0 AND min(rn) = 1 AND max(rn) = count(*) AND count(DISTINCT rn) = count(*)
+FROM (SELECT row_number() OVER () AS rn FROM sample_test TABLESAMPLE 10% (SYSTEM, 42));
+----
+true
+
 statement ok
 pragma disable_optimizer;
 
