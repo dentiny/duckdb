@@ -1,5 +1,5 @@
 # name: test/sql/index/art/scan/test_art_compound_equality_scan.test
-# description: Index scans on compound ARTs with an equality or IN filter on every ART column.
+# description: Index scans on compound ARTs with equality, IN, prefix, and trailing range filters.
 # group: [scan]
 
 load __TEST_DIR__/test_art_compound_equality_scan.db
@@ -89,15 +89,53 @@ EXECUTE lookup(7, 1);
 ----
 v71
 
-# Filters on a prefix of the ART columns, or a range on one of them, do not use the ART.
+# Filters on a leading prefix or leading/trailing range use the ART; non-leading-only filters do not.
 
 query II
 EXPLAIN ANALYZE SELECT count(*) FROM t WHERE b = 3;
 ----
-analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM t WHERE b = 3;
+----
+1000
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b = 3 AND a > 997;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b = 3 AND a > 997 ORDER BY a;
+----
+v9983
+v9993
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b = 3 AND a < 2;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b = 3 AND a < 2 ORDER BY a;
+----
+v3
+v13
 
 query II
 EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b > 7;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a = 5 AND b > 7 ORDER BY b;
+----
+v58
+v59
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 
@@ -121,6 +159,16 @@ query II
 SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
 ----
 15	73575
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98';
+----
+28
 
 # More key combinations, or matching rows, than the maximum index scan count do not use the ART.
 
@@ -196,51 +244,6 @@ query II
 SELECT count(*), sum(id) FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r = 7;
 ----
 6	1302
-
-# Dense integer IN list on a leading key column (rewritten to a bounded range by FilterCombiner).
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE b IN (1, 2, 3) AND a = 5;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE b IN (1, 2, 3) AND a = 5 ORDER BY s;
-----
-v51
-v52
-v53
-
-# Integral range expansion at type min/max boundaries.
-
-statement ok
-CREATE TABLE b_edge (k1 TINYINT, k2 TINYINT, v INTEGER, PRIMARY KEY (k1, k2));
-
-statement ok
-INSERT INTO b_edge SELECT (i - 128)::TINYINT, (j % 4)::TINYINT, i * 10 + j FROM range(256) r1(i), range(4) r2(j);
-
-query II
-EXPLAIN ANALYZE SELECT v FROM b_edge WHERE k1 IN (125, 126, 127) AND k2 = 1;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT v FROM b_edge WHERE k1 IN (125, 126, 127) AND k2 = 1 ORDER BY v;
-----
-2531
-2541
-2551
-
-query I
-SELECT v FROM b_edge WHERE k1 IN (-128, -127, -126) AND k2 = 1 ORDER BY v;
-----
-1
-11
-21
-
-query I
-SELECT v FROM b_edge WHERE k1 > 127 AND k2 = 1;
-----
 
 # An ART on an expression does not use the compound scan.
 

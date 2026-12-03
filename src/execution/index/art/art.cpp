@@ -39,31 +39,15 @@
 
 namespace duckdb {
 
-enum class ARTScanType : uint8_t {
-	//! Equality lookup for one key.
-	EQUALITY,
-	//! Range lookup with one or two bounds.
-	RANGE,
-	//! Equality lookups for multiple keys.
-	BATCH_EQUALITY
-};
-
 struct ARTIndexScanState : public IndexScanState {
-	explicit ARTIndexScanState(ARTScanType scan_type) : scan_type(scan_type) {
-	}
-	ARTIndexScanState(ARTScanType scan_type, unique_ptr<DataChunk> key_columns)
-	    : scan_type(scan_type), batch_equality_keys(std::move(key_columns)) {
-		D_ASSERT(scan_type == ARTScanType::BATCH_EQUALITY);
-		D_ASSERT(batch_equality_keys);
+	ARTIndexScanState(vector<vector<Value>> prefix_values_p, ARTScanRange trailing_range_p)
+	    : prefix_values(std::move(prefix_values_p)), trailing_range(std::move(trailing_range_p)) {
 	}
 
-	ARTScanType scan_type;
-	unique_ptr<DataChunk> batch_equality_keys;
-	//! The predicates to scan.
-	//! A single predicate for point lookups, and two predicates for range scans.
-	Value values[2];
-	//! The expressions over the scan predicates.
-	ExpressionType expressions[2] = {ExpressionType::INVALID, ExpressionType::INVALID};
+	//! Per-column equality/IN values for a leading prefix of the index columns.
+	vector<vector<Value>> prefix_values;
+	//! Optional range bounds on the column immediately following prefix_values.
+	ARTScanRange trailing_range;
 };
 
 //===--------------------------------------------------------------------===//
@@ -191,27 +175,6 @@ uint8_t ART::GetAllocatorCount(const ARTSerializationFormat format) {
 // Initialize Scans
 //===--------------------------------------------------------------------===//
 
-static unique_ptr<IndexScanState> InitializeScanSinglePredicate(const Value &value,
-                                                                const ExpressionType expression_type) {
-	auto scan_type = expression_type == ExpressionType::COMPARE_EQUAL ? ARTScanType::EQUALITY : ARTScanType::RANGE;
-	auto result = make_uniq<ARTIndexScanState>(scan_type);
-	result->values[0] = value;
-	result->expressions[0] = expression_type;
-	return std::move(result);
-}
-
-static unique_ptr<IndexScanState> InitializeScanTwoPredicates(const Value &low_value,
-                                                              const ExpressionType low_expression_type,
-                                                              const Value &high_value,
-                                                              const ExpressionType high_expression_type) {
-	auto result = make_uniq<ARTIndexScanState>(ARTScanType::RANGE);
-	result->values[0] = low_value;
-	result->expressions[0] = low_expression_type;
-	result->values[1] = high_value;
-	result->expressions[1] = high_expression_type;
-	return std::move(result);
-}
-
 //! Matches a comparison between the index expression and a non-NULL constant.
 static bool TryMatchComparison(const Expression &expr, const Expression &filter_expr, ExpressionType &comparison_type,
                                Value &constant_value) {
@@ -310,7 +273,7 @@ unique_ptr<IndexScanState> ART::TryInitializeScan(const Expression &expr, const 
 			continue;
 		}
 		if (comparison_type == ExpressionType::COMPARE_EQUAL) {
-			return InitializeScanSinglePredicate(constant_value, ExpressionType::COMPARE_EQUAL);
+			return make_uniq<ARTIndexScanState>(vector<vector<Value>> {{std::move(constant_value)}}, ARTScanRange());
 		}
 		add_bound(constant_value, comparison_type);
 	}
@@ -320,24 +283,38 @@ unique_ptr<IndexScanState> ART::TryInitializeScan(const Expression &expr, const 
 		return nullptr;
 	}
 
-	// Initialize the index scan state and return it.
-	if (!low_value.IsNull() && !high_value.IsNull()) {
-		// Two-sided predicate.
-		return InitializeScanTwoPredicates(low_value, low_comparison_type, high_value, high_comparison_type);
-	}
+	ARTScanRange range;
 	if (!low_value.IsNull()) {
-		// Less-than predicate.
-		return InitializeScanSinglePredicate(low_value, low_comparison_type);
+		range.lower = std::move(low_value);
+		range.lower_inclusive = low_comparison_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
 	}
-	// Greater-than predicate.
-	return InitializeScanSinglePredicate(high_value, high_comparison_type);
+	if (!high_value.IsNull()) {
+		range.upper = std::move(high_value);
+		range.upper_inclusive = high_comparison_type == ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	}
+	return make_uniq<ARTIndexScanState>(vector<vector<Value>>(), std::move(range));
 }
 
-unique_ptr<IndexScanState> ART::InitializeBatchScan(unique_ptr<DataChunk> key_columns) const {
-	if (!key_columns || key_columns->GetTypes() != logical_types) {
-		throw InternalException("ART batch scan keys must have the index's logical types");
+unique_ptr<IndexScanState> ART::InitializeScan(vector<vector<Value>> prefix_values, ARTScanRange trailing_range) const {
+	const auto matched_cols = prefix_values.size() + (trailing_range.HasBounds() ? 1 : 0);
+	if (matched_cols == 0 || matched_cols > logical_types.size()) {
+		throw InternalException("ART scan predicates must match at least one and at most all index columns");
 	}
-	return make_uniq<ARTIndexScanState>(ARTScanType::BATCH_EQUALITY, std::move(key_columns));
+	for (idx_t col_idx = 0; col_idx < prefix_values.size(); col_idx++) {
+		for (const auto &value : prefix_values[col_idx]) {
+			if (value.IsNull() || value.type() != logical_types[col_idx]) {
+				throw InternalException("ART scan keys must be non-NULL and have the index's logical types");
+			}
+		}
+	}
+	if (trailing_range.HasBounds()) {
+		const auto &range_type = logical_types[prefix_values.size()];
+		if ((!trailing_range.lower.IsNull() && trailing_range.lower.type() != range_type) ||
+		    (!trailing_range.upper.IsNull() && trailing_range.upper.type() != range_type)) {
+			throw InternalException("ART range bounds must have the index's logical type");
+		}
+	}
+	return make_uniq<ARTIndexScanState>(std::move(prefix_values), std::move(trailing_range));
 }
 
 //===--------------------------------------------------------------------===//
@@ -864,27 +841,58 @@ ARTSearchResult ART::SearchCloseRange(const ARTKey &lower_bound, const ARTKey &u
 	           : ARTSearchResult::CAPACITY_EXCEEDED;
 }
 
-ARTSearchResult ART::ScanBatch(DataChunk &input, RowIdVectorOutput &row_ids) const {
-	D_ASSERT(input.GetTypes() == logical_types);
-	if (input.size() == 0) {
-		return ARTSearchResult::COMPLETED;
+ARTSearchResult ART::ScanPrefix(const ARTKey &prefix, const ARTKey &lower_key, const ARTKey &upper_key,
+                                const ARTScanRange &range, const bool is_full_key, unsafe_vector<data_t> &lower_buf,
+                                unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const {
+	if (!range.HasBounds()) {
+		return is_full_key ? SearchEqual(prefix, row_ids) : SearchCloseRange(prefix, prefix, true, true, row_ids);
 	}
-	ArenaAllocator arena(Allocator::Get(db));
-	unsafe_vector<ARTKey> keys(input.size());
-	if (HasLegacyGeometryKeys()) {
-		DataChunk converted;
-		ConvertKeyInput(input, converted);
-		GenerateKeys<>(arena, converted, keys);
-	} else {
-		GenerateKeys<>(arena, input, keys);
+	auto concat = [](const ARTKey &pfx, const ARTKey &bound, unsafe_vector<data_t> &buf) {
+		if (pfx.Empty()) {
+			return bound;
+		}
+		buf.resize(pfx.len + bound.len);
+		memcpy(buf.data(), pfx.data, pfx.len);
+		memcpy(buf.data() + pfx.len, bound.data, bound.len);
+		return ARTKey(buf.data(), buf.size());
+	};
+	if (!lower_key.Empty() && !upper_key.Empty()) {
+		auto lo = concat(prefix, lower_key, lower_buf);
+		auto hi = concat(prefix, upper_key, upper_buf);
+		return SearchCloseRange(lo, hi, range.lower_inclusive, range.upper_inclusive, row_ids);
 	}
-	IndexLock guard(*this);
-	for (const auto &key : keys) {
-		D_ASSERT(!key.Empty());
-		if (SearchEqual(key, row_ids) == ARTSearchResult::CAPACITY_EXCEEDED) {
+	if (!lower_key.Empty()) {
+		auto lo = concat(prefix, lower_key, lower_buf);
+		return prefix.Empty() ? SearchGreater(lo, range.lower_inclusive, row_ids)
+		                      : SearchCloseRange(lo, prefix, range.lower_inclusive, true, row_ids);
+	}
+	auto hi = concat(prefix, upper_key, upper_buf);
+	return prefix.Empty() ? SearchLess(hi, range.upper_inclusive, row_ids)
+	                      : SearchCloseRange(prefix, hi, true, range.upper_inclusive, row_ids);
+}
+
+ARTSearchResult ART::ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_keys, const idx_t col_idx,
+                                         const ARTKey &lower_key, const ARTKey &upper_key, const ARTScanRange &range,
+                                         const bool is_full_key, unsafe_vector<data_t> &prefix_buf,
+                                         unsafe_vector<data_t> &lower_buf, unsafe_vector<data_t> &upper_buf,
+                                         RowIdVectorOutput &row_ids) const {
+	const auto base_len = prefix_buf.size();
+	for (const auto &col_key : prefix_keys[col_idx]) {
+		prefix_buf.resize(base_len + col_key.len);
+		memcpy(prefix_buf.data() + base_len, col_key.data, col_key.len);
+		ARTSearchResult res;
+		if (col_idx + 1 == prefix_keys.size()) {
+			ARTKey prefix(prefix_buf.data(), prefix_buf.size());
+			res = ScanPrefix(prefix, lower_key, upper_key, range, is_full_key, lower_buf, upper_buf, row_ids);
+		} else {
+			res = ScanPrefixRecursive(prefix_keys, col_idx + 1, lower_key, upper_key, range, is_full_key, prefix_buf,
+			                          lower_buf, upper_buf, row_ids);
+		}
+		if (res == ARTSearchResult::CAPACITY_EXCEEDED) {
 			return ARTSearchResult::CAPACITY_EXCEEDED;
 		}
 	}
+	prefix_buf.resize(base_len);
 	return ARTSearchResult::COMPLETED;
 }
 
@@ -898,61 +906,56 @@ bool ART::Scan(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 
 ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 	auto &scan_state = state.Cast<ARTIndexScanState>();
-	switch (scan_state.scan_type) {
-	case ARTScanType::EQUALITY: {
-		D_ASSERT(!scan_state.batch_equality_keys);
-		D_ASSERT(!scan_state.values[0].IsNull());
-		D_ASSERT(scan_state.values[1].IsNull());
-		D_ASSERT(scan_state.expressions[0] == ExpressionType::COMPARE_EQUAL);
-		D_ASSERT(scan_state.values[0].type().InternalType() == types[0]);
-		ArenaAllocator arena_allocator(Allocator::Get(db));
-		auto key = ARTKey::CreateKey(arena_allocator, scan_state.values[0], storage_version);
-		IndexLock l(*this);
-		return SearchEqual(key, row_ids);
-	}
-	case ARTScanType::RANGE:
-		D_ASSERT(!scan_state.batch_equality_keys);
-		D_ASSERT(!scan_state.values[0].IsNull());
-		return ScanRange(scan_state, row_ids);
-	case ARTScanType::BATCH_EQUALITY:
-		D_ASSERT(scan_state.batch_equality_keys);
-		return ScanBatch(*scan_state.batch_equality_keys, row_ids);
-	default:
-		throw InternalException("Invalid ART scan type");
-	}
-}
-
-ARTSearchResult ART::ScanRange(ARTIndexScanState &scan_state, RowIdVectorOutput &row_ids) const {
-	D_ASSERT(scan_state.values[0].type().InternalType() == types[0]);
-	ArenaAllocator arena_allocator(Allocator::Get(db));
-
-	auto key = ARTKey::CreateKey(arena_allocator, scan_state.values[0], storage_version);
-
-	IndexLock l(*this);
-	if (scan_state.values[1].IsNull()) {
-		// Single predicate.
-		switch (scan_state.expressions[0]) {
-		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-			return SearchGreater(key, true, row_ids);
-		case ExpressionType::COMPARE_GREATERTHAN:
-			return SearchGreater(key, false, row_ids);
-		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-			return SearchLess(key, true, row_ids);
-		case ExpressionType::COMPARE_LESSTHAN:
-			return SearchLess(key, false, row_ids);
-		default:
-			throw InternalException("Index scan type not implemented");
+	for (const auto &values : scan_state.prefix_values) {
+		if (values.empty()) {
+			return ARTSearchResult::COMPLETED;
 		}
 	}
+	const auto &range = scan_state.trailing_range;
+	ArenaAllocator arena(Allocator::Get(db));
+	ARTKey lower_key =
+	    range.lower.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, scan_state.trailing_range.lower, storage_version);
+	ARTKey upper_key =
+	    range.upper.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, scan_state.trailing_range.upper, storage_version);
 
-	// Two predicates.
-	D_ASSERT(scan_state.values[1].type().InternalType() == types[0]);
-
-	auto upper_bound = ARTKey::CreateKey(arena_allocator, scan_state.values[1], storage_version);
-
-	bool left_equal = scan_state.expressions[0] == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
-	bool right_equal = scan_state.expressions[1] == ExpressionType::COMPARE_LESSTHANOREQUALTO;
-	return SearchCloseRange(key, upper_bound, left_equal, right_equal, row_ids);
+	unsafe_vector<data_t> lower_buf;
+	unsafe_vector<data_t> upper_buf;
+	if (scan_state.prefix_values.empty()) {
+		D_ASSERT(range.HasBounds());
+		IndexLock guard(*this);
+		return ScanPrefix(ARTKey(), lower_key, upper_key, range, false, lower_buf, upper_buf, row_ids);
+	}
+	const bool is_full_key = scan_state.prefix_values.size() == logical_types.size();
+	if (scan_state.prefix_values.size() == 1) {
+		IndexLock guard(*this);
+		for (auto &value : scan_state.prefix_values[0]) {
+			auto key = ARTKey::CreateKey(arena, value, storage_version);
+			if (ScanPrefix(key, lower_key, upper_key, range, is_full_key, lower_buf, upper_buf, row_ids) ==
+			    ARTSearchResult::CAPACITY_EXCEEDED) {
+				return ARTSearchResult::CAPACITY_EXCEEDED;
+			}
+		}
+		return ARTSearchResult::COMPLETED;
+	}
+	vector<vector<ARTKey>> prefix_keys;
+	prefix_keys.reserve(scan_state.prefix_values.size());
+	idx_t max_prefix_len = 0;
+	for (auto &values : scan_state.prefix_values) {
+		vector<ARTKey> keys;
+		keys.reserve(values.size());
+		idx_t max_col_len = 0;
+		for (auto &value : values) {
+			keys.push_back(ARTKey::CreateKey(arena, value, storage_version));
+			max_col_len = MaxValue(max_col_len, keys.back().len);
+		}
+		max_prefix_len += max_col_len;
+		prefix_keys.push_back(std::move(keys));
+	}
+	unsafe_vector<data_t> prefix_buf;
+	prefix_buf.reserve(max_prefix_len);
+	IndexLock guard(*this);
+	return ScanPrefixRecursive(prefix_keys, 0, lower_key, upper_key, range, is_full_key, prefix_buf, lower_buf,
+	                           upper_buf, row_ids);
 }
 
 //===--------------------------------------------------------------------===//

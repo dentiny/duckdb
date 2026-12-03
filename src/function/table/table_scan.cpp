@@ -9,7 +9,6 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
-#include "duckdb/common/limits.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -1082,77 +1081,10 @@ static bool ValueQualifies(const Value &value, const vector<ComparisonCondition>
 	return true;
 }
 
-//! Expands a bounded integral range (such as a dense integer IN list rewritten to >= and <=) up to max_values.
-static bool TryExpandIntegralRange(const LogicalType &key_type, const vector<ComparisonCondition> &comparisons,
-                                   idx_t max_values, vector<Value> &values) {
-	if (!key_type.IsIntegral() || key_type.id() == LogicalTypeId::UHUGEINT || max_values == 0) {
-		return false;
-	}
-	bool has_lower = false;
-	bool has_upper = false;
-	hugeint_t low = NumericLimits<hugeint_t>::Minimum();
-	hugeint_t high = NumericLimits<hugeint_t>::Maximum();
-	for (const auto &comp : comparisons) {
-		auto val = comp.constant.GetValue<hugeint_t>();
-		switch (comp.type) {
-		case ExpressionType::COMPARE_GREATERTHAN:
-			if (val == NumericLimits<hugeint_t>::Maximum()) {
-				return false;
-			}
-			val += 1;
-			DUCKDB_EXPLICIT_FALLTHROUGH;
-		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-			if (!has_lower || val > low) {
-				low = val;
-				has_lower = true;
-			}
-			break;
-		case ExpressionType::COMPARE_LESSTHAN:
-			if (val == NumericLimits<hugeint_t>::Minimum()) {
-				return false;
-			}
-			val -= 1;
-			DUCKDB_EXPLICIT_FALLTHROUGH;
-		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-			if (!has_upper || val < high) {
-				high = val;
-				has_upper = true;
-			}
-			break;
-		default:
-			break;
-		}
-	}
-	if (!has_lower || !has_upper || low > high) {
-		return false;
-	}
-	uint64_t span_upper = static_cast<uint64_t>(high.upper) - static_cast<uint64_t>(low.upper);
-	uint64_t span_lower = high.lower - low.lower;
-	if (high.lower < low.lower) {
-		span_upper--;
-	}
-	if (span_upper != 0 || span_lower >= max_values) {
-		return false;
-	}
-	const bool has_alias = key_type.HasAlias();
-	values.reserve(span_lower + 1);
-	for (idx_t i = 0; i <= span_lower; i++) {
-		auto value = Value::Numeric(key_type, low);
-		if (has_alias) {
-			value = value.WithType(key_type);
-		}
-		if (ValueQualifies(value, comparisons)) {
-			values.push_back(std::move(value));
-		}
-		if (i < span_lower) {
-			low += 1;
-		}
-	}
-	return !values.empty();
-}
+enum class ColumnPredicateKind : uint8_t { NONE, VALUES, RANGE, EMPTY };
 
-static bool ExtractValuesFromExpression(const Expression &expr, const LogicalType &key_type, idx_t max_values,
-                                        bool allow_integral_range, vector<Value> &values) {
+static ColumnPredicateKind ExtractColumnPredicate(const Expression &expr, const LogicalType &key_type,
+                                                  vector<Value> &values, ARTScanRange &range) {
 	bool has_values = false;
 	value_set_t in_values;
 	vector<ComparisonCondition> comparisons;
@@ -1163,12 +1095,35 @@ static bool ExtractValuesFromExpression(const Expression &expr, const LogicalTyp
 				values.push_back(value);
 			}
 		}
-		return !values.empty();
+		return values.empty() ? ColumnPredicateKind::EMPTY : ColumnPredicateKind::VALUES;
 	}
-	if (allow_integral_range && !comparisons.empty()) {
-		return TryExpandIntegralRange(key_type, comparisons, max_values, values);
+	for (const auto &comp : comparisons) {
+		switch (comp.type) {
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+			bool inclusive = comp.type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+			if (range.lower.IsNull() || ValueOperations::GreaterThan(comp.constant, range.lower) ||
+			    (ValueOperations::Equals(comp.constant, range.lower) && !inclusive)) {
+				range.lower = comp.constant;
+				range.lower_inclusive = inclusive;
+			}
+			break;
+		}
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO: {
+			bool inclusive = comp.type == ExpressionType::COMPARE_LESSTHANOREQUALTO;
+			if (range.upper.IsNull() || ValueOperations::LessThan(comp.constant, range.upper) ||
+			    (ValueOperations::Equals(comp.constant, range.upper) && !inclusive)) {
+				range.upper = comp.constant;
+				range.upper_inclusive = inclusive;
+			}
+			break;
+		}
+		default:
+			break;
+		}
 	}
-	return false;
+	return range.HasBounds() ? ColumnPredicateKind::RANGE : ColumnPredicateKind::NONE;
 }
 
 //! Returns the position of the column in the scan input, or an invalid index if the scan does not read it.
@@ -1185,8 +1140,8 @@ static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, c
 	return ProjectionIndex();
 }
 
-//! Initializes a batch scan of the ART if every ART column has an equality, IN, or bounded integral range filter.
-static unique_ptr<IndexScanState> TryInitializeEqualityScan(const IndexReadHandle<ART> &art,
+//! Initializes a scan on a prefix of the ART's column references (equality/IN values plus an optional trailing range).
+static unique_ptr<IndexScanState> TryInitializeCompoundScan(const IndexReadHandle<ART> &art,
                                                             const ColumnList &column_list,
                                                             const TableFunctionInitInput &input,
                                                             const TableFilterSet &filter_set, idx_t max_count) {
@@ -1196,61 +1151,50 @@ static unique_ptr<IndexScanState> TryInitializeEqualityScan(const IndexReadHandl
 	auto &indexed_columns = art->GetColumnIds();
 	auto &key_types = art->GetLogicalTypes();
 	const auto expr_count = art->UnboundExpressionCount();
-	// Only expand bounded integral ranges on compound ARTs; single-column ARTs use the native range scan.
-	const bool allow_integral_range = expr_count > 1;
-	vector<vector<Value>> column_values;
-	column_values.reserve(expr_count);
-	idx_t key_count = 1;
+	vector<vector<Value>> prefix_values;
+	ARTScanRange trailing_range;
+	idx_t prefix_count = 1;
 	for (idx_t expr_idx = 0; expr_idx < expr_count; expr_idx++) {
 		D_ASSERT(art->unbound_expressions[expr_idx]);
 		auto &index_expr = *art->unbound_expressions[expr_idx];
 		if (index_expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-			return nullptr;
+			break;
 		}
 		// The binding is an ordinal into indexed_columns, not necessarily the order of the index expressions.
 		auto &colref = index_expr.Cast<BoundColumnRefExpression>();
 		auto &col = column_list.GetColumn(PhysicalIndex(indexed_columns[colref.Binding().column_index]));
 		auto storage_index = GetScanColumnIndex(input, col);
 		if (!storage_index.IsValid()) {
-			return nullptr;
+			break;
 		}
 		auto filter = filter_set.TryGetFilterByColumnIndex(storage_index);
 		if (!filter) {
-			return nullptr;
+			break;
 		}
-		auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeEqualityScan");
+		auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeCompoundScan");
 		vector<Value> values;
-		auto max_values = max_count / key_count;
-		if (!ExtractValuesFromExpression(*expr_filter.expr, key_types[expr_idx], max_values, allow_integral_range,
-		                                 values)) {
-			return nullptr;
+		ARTScanRange range;
+		auto kind = ExtractColumnPredicate(*expr_filter.expr, key_types[expr_idx], values, range);
+		if (kind == ColumnPredicateKind::EMPTY) {
+			return art->InitializeScan(vector<vector<Value>>(1), ARTScanRange());
 		}
-		if (values.size() > max_values) {
-			return nullptr;
+		if (kind == ColumnPredicateKind::VALUES) {
+			if (values.size() > max_count / prefix_count) {
+				return nullptr;
+			}
+			prefix_count *= values.size();
+			prefix_values.push_back(std::move(values));
+			continue;
 		}
-		key_count *= values.size();
-		column_values.push_back(std::move(values));
-	}
-
-	if (column_values.size() == 1 && column_values[0].size() == 1) {
-		auto &index_expr = *art->unbound_expressions[0];
-		auto filter_expr = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, index_expr.Copy(),
-		                                                     make_uniq<BoundConstantExpression>(column_values[0][0]));
-		return art->TryInitializeScan(index_expr, *filter_expr);
-	}
-
-	// Append the cartesian product with the leading ART column varying slowest for locality.
-	auto key_columns = make_uniq<DataChunk>();
-	key_columns->Initialize(Allocator::DefaultAllocator(), key_types, key_count);
-	for (idx_t key_idx = 0; key_idx < key_count; key_idx++) {
-		idx_t remainder = key_idx;
-		for (idx_t col_idx = column_values.size(); col_idx > 0; col_idx--) {
-			auto &values = column_values[col_idx - 1];
-			key_columns->data[col_idx - 1].Append(values[remainder % values.size()]);
-			remainder /= values.size();
+		if (kind == ColumnPredicateKind::RANGE) {
+			trailing_range = std::move(range);
 		}
+		break;
 	}
-	return art->InitializeBatchScan(std::move(key_columns));
+	if (prefix_values.empty() && !trailing_range.HasBounds()) {
+		return nullptr;
+	}
+	return art->InitializeScan(std::move(prefix_values), std::move(trailing_range));
 }
 
 //! Initializes a scan of a single-expression ART with the filter on its column, e.g., a range scan.
@@ -1296,7 +1240,7 @@ static unique_ptr<IndexScanState> TryInitializeRangeScan(const IndexReadHandle<A
 static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
                                                        const TableFunctionInitInput &input,
                                                        const TableFilterSet &filter_set, idx_t max_count) {
-	auto scan_state = TryInitializeEqualityScan(art, column_list, input, filter_set, max_count);
+	auto scan_state = TryInitializeCompoundScan(art, column_list, input, filter_set, max_count);
 	if (scan_state || art->UnboundExpressionCount() != 1) {
 		return scan_state;
 	}
@@ -1347,9 +1291,7 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 	auto &filter_set = *input.filters;
 
 	// Scan one ART with the filters on its columns. The index scan applies all filters to the fetched rows.
-	// FIXME: For multiple filters, i.e., a = 11 AND b = 24, we could also
-	// 1. Scan the ARTs for a = 11 and b = 24, and intersect the row IDs.
-	// 2. Scan a compound ART on (a, b, c) with filters on a prefix of its columns.
+	// FIXME: For multiple filters on separate ARTs (a = 11 AND b = 24), we could scan both and intersect row IDs.
 	// FIXME: We use the first ART within the thresholds, not the most selective one. Each failed probe can scan up
 	// to max_count row IDs before falling back to a table scan.
 	if (!filter_set.HasFilters()) {
