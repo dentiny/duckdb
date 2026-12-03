@@ -519,6 +519,109 @@ RESET index_scan_percentage;
 statement ok
 RESET index_scan_max_count;
 
+# Dense integer IN / OR / BETWEEN on leading key columns expand when a subsequent column is also constrained.
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b IN (1, 2, 3) AND a = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b IN (1, 2, 3) AND a = 5 ORDER BY s;
+----
+v51
+v52
+v53
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE (b = 1 OR b = 2 OR b = 3) AND a = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE (b = 1 OR b = 2 OR b = 3) AND a = 5 ORDER BY s;
+----
+v51
+v52
+v53
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b BETWEEN 1 AND 3 AND a > 997;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b BETWEEN 1 AND 3 AND a > 997 ORDER BY b, a;
+----
+v9981
+v9991
+v9982
+v9992
+v9983
+v9993
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b > 1 AND b < 3 AND a = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b > 1 AND b < 3 AND a = 5;
+----
+v52
+
+query I
+SELECT s FROM t WHERE b > 1 AND b < 2 AND a = 5;
+----
+
+# Integral range expansion at TINYINT min/max boundaries (tight max_count requires expanding k1 + matching k2).
+
+statement ok
+CREATE TABLE b_edge (k1 TINYINT, k2 TINYINT, v INTEGER, PRIMARY KEY (k1, k2));
+
+statement ok
+INSERT INTO b_edge SELECT (i - 128)::TINYINT, (j % 4)::TINYINT, i * 10 + j FROM range(256) r1(i), range(4) r2(j);
+
+statement ok
+SET index_scan_percentage = 0;
+
+statement ok
+SET index_scan_max_count = 5;
+
+query II
+EXPLAIN ANALYZE SELECT v FROM b_edge WHERE k1 IN (125, 126, 127) AND k2 = 1;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT v FROM b_edge WHERE k1 IN (125, 126, 127) AND k2 = 1 ORDER BY v;
+----
+2531
+2541
+2551
+
+query II
+EXPLAIN ANALYZE SELECT v FROM b_edge WHERE k1 IN (-128, -127, -126) AND k2 = 1;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT v FROM b_edge WHERE k1 IN (-128, -127, -126) AND k2 = 1 ORDER BY v;
+----
+1
+11
+21
+
+query I
+SELECT v FROM b_edge WHERE k1 > 127 AND k2 = 1;
+----
+
+statement ok
+RESET index_scan_percentage;
+
+statement ok
+RESET index_scan_max_count;
+
 # An ART loaded from disk.
 
 statement ok

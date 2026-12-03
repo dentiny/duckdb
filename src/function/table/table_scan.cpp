@@ -9,6 +9,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -1082,9 +1083,61 @@ static bool ValueQualifies(const Value &value, const vector<ComparisonCondition>
 
 enum class ColumnPredicateKind : uint8_t { NONE, VALUES, RANGE, EMPTY };
 
+enum class IntegralRangeExpansion : uint8_t { NOT_EXPANDED, EXPANDED, EMPTY };
+
+//! Expands a bounded integral range up to max_values (handling dense integer IN lists rewritten to >= and <=).
+static IntegralRangeExpansion TryExpandIntegralRange(const LogicalType &key_type, const ARTScanRange &range,
+                                                     const vector<ComparisonCondition> &comparisons, idx_t max_values,
+                                                     vector<Value> &values) {
+	if (!key_type.IsIntegral() || key_type.id() == LogicalTypeId::UHUGEINT || range.lower.IsNull() ||
+	    range.upper.IsNull()) {
+		return IntegralRangeExpansion::NOT_EXPANDED;
+	}
+	auto low = range.lower.GetValue<hugeint_t>();
+	auto high = range.upper.GetValue<hugeint_t>();
+	if (!range.lower_inclusive) {
+		if (low == NumericLimits<hugeint_t>::Maximum()) {
+			return IntegralRangeExpansion::EMPTY;
+		}
+		low += 1;
+	}
+	if (!range.upper_inclusive) {
+		if (high == NumericLimits<hugeint_t>::Minimum()) {
+			return IntegralRangeExpansion::EMPTY;
+		}
+		high -= 1;
+	}
+	if (low > high) {
+		return IntegralRangeExpansion::EMPTY;
+	}
+	uint64_t span_upper = static_cast<uint64_t>(high.upper) - static_cast<uint64_t>(low.upper);
+	uint64_t span_lower = high.lower - low.lower;
+	if (high.lower < low.lower) {
+		span_upper--;
+	}
+	if (max_values == 0 || span_upper != 0 || span_lower >= max_values) {
+		return IntegralRangeExpansion::NOT_EXPANDED;
+	}
+	const bool has_alias = key_type.HasAlias();
+	values.reserve(span_lower + 1);
+	for (idx_t i = 0; i <= span_lower; i++) {
+		auto value = Value::Numeric(key_type, low);
+		if (has_alias) {
+			value = value.WithType(key_type);
+		}
+		if (ValueQualifies(value, comparisons)) {
+			values.push_back(std::move(value));
+		}
+		if (i < span_lower) {
+			low += 1;
+		}
+	}
+	return values.empty() ? IntegralRangeExpansion::EMPTY : IntegralRangeExpansion::EXPANDED;
+}
+
 static ColumnPredicateKind ExtractColumnPredicate(const Expression &expr, const Expression &target_expr,
-                                                  const LogicalType &key_type, vector<Value> &values,
-                                                  ARTScanRange &range) {
+                                                  const LogicalType &key_type, idx_t max_expand_values,
+                                                  vector<Value> &values, ARTScanRange &range) {
 	bool has_values = false;
 	value_set_t in_values;
 	vector<ComparisonCondition> comparisons;
@@ -1132,6 +1185,14 @@ static ColumnPredicateKind ExtractColumnPredicate(const Expression &expr, const 
 				return ColumnPredicateKind::EMPTY;
 			}
 			values.push_back(std::move(range.lower));
+			range = ARTScanRange();
+			return ColumnPredicateKind::VALUES;
+		}
+		auto expansion = TryExpandIntegralRange(key_type, range, comparisons, max_expand_values, values);
+		if (expansion == IntegralRangeExpansion::EMPTY) {
+			return ColumnPredicateKind::EMPTY;
+		}
+		if (expansion == IntegralRangeExpansion::EXPANDED) {
 			return ColumnPredicateKind::VALUES;
 		}
 	}
@@ -1183,6 +1244,8 @@ static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART
 	const auto expr_count = art->UnboundExpressionCount();
 	vector<vector<Value>> prefix_values;
 	ARTScanRange trailing_range;
+	optional_idx expanded_prefix_idx;
+	ARTScanRange expanded_range;
 	idx_t prefix_count = 1;
 	for (idx_t expr_idx = 0; expr_idx < expr_count; expr_idx++) {
 		D_ASSERT(art->unbound_expressions[expr_idx]);
@@ -1213,22 +1276,37 @@ static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART
 		const Expression &target_expr = owned_target ? *owned_target : col_ref;
 		vector<Value> values;
 		ARTScanRange range;
-		auto kind = ExtractColumnPredicate(*expr_filter.expr, target_expr, key_types[expr_idx], values, range);
+		const idx_t max_values = max_count / prefix_count;
+		const idx_t max_expand = (expr_idx + 1 < expr_count) ? max_values : 1;
+		auto kind =
+		    ExtractColumnPredicate(*expr_filter.expr, target_expr, key_types[expr_idx], max_expand, values, range);
 		if (kind == ColumnPredicateKind::EMPTY) {
 			return art->InitializeScan(vector<vector<Value>>(1), ARTScanRange());
 		}
 		if (kind == ColumnPredicateKind::VALUES) {
-			if (values.size() > max_count / prefix_count) {
+			if (values.size() > max_values) {
 				break;
+			}
+			if (range.HasBounds() && values.size() > 1) {
+				// Keep the original range so we can revert if no subsequent column uses this expansion.
+				expanded_prefix_idx = prefix_values.size();
+				expanded_range = std::move(range);
+			} else {
+				expanded_prefix_idx.SetInvalid();
 			}
 			prefix_count *= values.size();
 			prefix_values.push_back(std::move(values));
 			continue;
 		}
 		if (kind == ColumnPredicateKind::RANGE) {
+			expanded_prefix_idx.SetInvalid();
 			trailing_range = std::move(range);
 		}
 		break;
+	}
+	if (expanded_prefix_idx.IsValid()) {
+		prefix_values.resize(expanded_prefix_idx.GetIndex());
+		trailing_range = std::move(expanded_range);
 	}
 	if (prefix_values.empty() && !trailing_range.HasBounds()) {
 		return nullptr;

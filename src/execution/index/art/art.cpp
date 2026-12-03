@@ -780,9 +780,13 @@ bool ART::Scan(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 
 ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 	const auto &scan_state = state.Cast<ARTIndexScanState>();
+	bool single_prefix = true;
 	for (const auto &values : scan_state.prefix_values) {
 		if (values.empty()) {
 			return ARTSearchResult::COMPLETED;
+		}
+		if (values.size() > 1) {
+			single_prefix = false;
 		}
 	}
 	const auto &range = scan_state.trailing_range;
@@ -792,11 +796,14 @@ ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_
 
 	unsafe_vector<data_t> lower_buf;
 	unsafe_vector<data_t> upper_buf;
-	if (scan_state.prefix_values.empty() ||
-	    (scan_state.prefix_values.size() == 1 && scan_state.prefix_values[0].size() == 1)) {
-		const ARTKey prefix = scan_state.prefix_values.empty()
-		                          ? ARTKey()
-		                          : ARTKey::CreateKey(arena, scan_state.prefix_values[0][0], storage_version);
+	if (single_prefix) {
+		ARTKey prefix;
+		if (!scan_state.prefix_values.empty()) {
+			prefix = ARTKey::CreateKey(arena, scan_state.prefix_values[0][0], storage_version);
+			for (idx_t col_idx = 1; col_idx < scan_state.prefix_values.size(); col_idx++) {
+				prefix.Concat(arena, ARTKey::CreateKey(arena, scan_state.prefix_values[col_idx][0], storage_version));
+			}
+		}
 		IndexLock guard(*this);
 		if (!root_ptr.HasMetadata()) {
 			return ARTSearchResult::COMPLETED;
