@@ -985,14 +985,15 @@ static void CollectValuesAndComparisonsFromExpression(const Expression &expr, co
 		if (comparison_type == ExpressionType::COMPARE_EQUAL ||
 		    comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
 			if (!has_values) {
-				in_values.insert(val);
+				in_values.insert(std::move(val));
 				has_values = true;
 			} else if (in_values.find(val) == in_values.end()) {
 				in_values.clear();
 			} else if (in_values.size() > 1) {
 				in_values.clear();
-				in_values.insert(val);
+				in_values.insert(std::move(val));
 			}
+			return;
 		}
 		comparisons.push_back({comparison_type, std::move(val)});
 		return;

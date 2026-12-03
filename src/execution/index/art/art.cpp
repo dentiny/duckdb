@@ -650,6 +650,10 @@ ARTSearchResult ART::SearchEqual(const ARTKey &key, RowIdVectorOutput &row_ids) 
 	if (!leaf_ptr) {
 		return ARTSearchResult::COMPLETED;
 	}
+	if (leaf_ptr.Get().GetType() == NType::LEAF_INLINED) {
+		return row_ids.TryAdd(leaf_ptr.Get().GetRowId()) ? ARTSearchResult::COMPLETED
+		                                                 : ARTSearchResult::CAPACITY_EXCEEDED;
+	}
 
 	Iterator it(*this);
 	it.FindMinimum(leaf_ptr.Get());
@@ -759,6 +763,10 @@ ARTSearchResult ART::ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_ke
 			ARTKey prefix(prefix_buf.data(), prefix_buf.size());
 			res = ScanPrefix(prefix, lower_key, upper_key, range, lower_buf, upper_buf, row_ids);
 		} else {
+			if (prefix_keys[col_idx + 1].size() > 1 &&
+			    !ARTOperator::Lookup(*this, root_ptr, ARTKey(prefix_buf.data(), prefix_buf.size()), 0)) {
+				continue;
+			}
 			res = ScanPrefixRecursive(prefix_keys, col_idx + 1, lower_key, upper_key, range, prefix_buf, lower_buf,
 			                          upper_buf, row_ids);
 		}
@@ -823,6 +831,7 @@ ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_
 		}
 		if (keys.size() > 1) {
 			std::sort(keys.begin(), keys.end(), [](const ARTKey &a, const ARTKey &b) { return b > a; });
+			keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 		}
 		max_prefix_len += max_col_len;
 		prefix_keys.push_back(std::move(keys));
