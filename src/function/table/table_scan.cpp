@@ -927,14 +927,18 @@ static bool CollectValuesAndComparisonsFromExpression(const Expression &expr, va
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
 	    expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		auto &op = expr.Cast<BoundOperatorExpression>();
-		if (op.GetChildren().empty() || op.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+		auto &children = op.GetChildren();
+		if (children.empty() || children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF) {
 			return false;
 		}
-		for (idx_t i = 1; i < op.GetChildren().size(); i++) {
-			if (op.GetChildren()[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+		// Check every child before inserting, a skipped conjunct must not leave a partial IN list behind.
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (children[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 				return false;
 			}
-			auto &value = op.GetChildren()[i]->Cast<BoundConstantExpression>().GetValue();
+		}
+		for (idx_t i = 1; i < children.size(); i++) {
+			auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
 			if (!value.IsNull()) {
 				in_values.insert(value);
 			}
@@ -944,6 +948,7 @@ static bool CollectValuesAndComparisonsFromExpression(const Expression &expr, va
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &comp = expr.Cast<BoundFunctionExpression>();
 		Value val;
+		auto comparison_type = comp.GetExpressionType();
 		auto &left = BoundComparisonExpression::Left(comp);
 		auto &right = BoundComparisonExpression::Right(comp);
 		bool left_is_ref = left.GetExpressionClass() == ExpressionClass::BOUND_REF;
@@ -952,25 +957,27 @@ static bool CollectValuesAndComparisonsFromExpression(const Expression &expr, va
 			val = right.Cast<BoundConstantExpression>().GetValue();
 		} else if (left.GetExpressionType() == ExpressionType::VALUE_CONSTANT && right_is_ref) {
 			val = left.Cast<BoundConstantExpression>().GetValue();
+			comparison_type = FlipComparisonExpression(comparison_type);
 		} else {
 			return false;
 		}
 		if (val.IsNull()) {
 			return false;
 		}
-		if (comp.GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+		// IS NOT DISTINCT FROM a non-NULL constant selects the same rows as equality.
+		if (comparison_type == ExpressionType::COMPARE_EQUAL ||
+		    comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
 			in_values.insert(val);
 		}
-		comparisons.push_back({comp.GetExpressionType(), std::move(val)});
+		comparisons.push_back({comparison_type, std::move(val)});
 		return true;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
 	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		// The index scan applies all filters to the fetched rows, so a conjunct without key values can be skipped.
 		auto &conj = expr.Cast<BoundConjunctionExpression>();
 		for (auto &child : conj.GetChildren()) {
-			if (!CollectValuesAndComparisonsFromExpression(*child, in_values, comparisons)) {
-				return false;
-			}
+			CollectValuesAndComparisonsFromExpression(*child, in_values, comparisons);
 		}
 		return true;
 	}
@@ -1053,7 +1060,7 @@ static unique_ptr<IndexScanState> TryInitializeIndexScan(const IndexReadHandle<A
 	BoundColumnRefExpression bound_ref(col.Name(), col.Type(), binding);
 
 	vector<Value> values;
-	if (!ExtractValuesFromExpression(*expr_filter.expr, col.Type(), values)) {
+	if (!bound_ref.Equals(index_expr) || !ExtractValuesFromExpression(*expr_filter.expr, col.Type(), values)) {
 		auto filter_expr = expr_filter.ToExpression(bound_ref);
 		return art->TryInitializeScan(index_expr, *filter_expr);
 	}
@@ -1061,10 +1068,6 @@ static unique_ptr<IndexScanState> TryInitializeIndexScan(const IndexReadHandle<A
 		auto filter_expr = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, bound_ref.Copy(),
 		                                                     make_uniq<BoundConstantExpression>(values[0]));
 		return art->TryInitializeScan(index_expr, *filter_expr);
-	}
-
-	if (!bound_ref.Equals(index_expr)) {
-		return nullptr;
 	}
 	auto key_columns = make_uniq<DataChunk>();
 	key_columns->Initialize(Allocator::DefaultAllocator(), {col.Type()}, values.size());

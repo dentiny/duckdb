@@ -43,6 +43,44 @@ SELECT s FROM t WHERE a IN (5, NULL) AND b = 3;
 ----
 v53
 
+# Comparisons on a key column narrow its IN list.
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND 6 < a AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7) AND 6 < a AND b = 3;
+----
+v73
+
+query I
+SELECT s FROM t WHERE a IN (5, 7) AND a > 10 AND b = 3;
+----
+
+# A conjunct without key values does not prevent the index scan.
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND a % 4 = 1 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7) AND a % 4 = 1 AND b = 3;
+----
+v53
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IS NOT DISTINCT FROM 5 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IS NOT DISTINCT FROM 5 AND b = 3;
+----
+v53
+
 statement ok
 PREPARE lookup AS SELECT s FROM t WHERE a = $1 AND b = $2;
 
