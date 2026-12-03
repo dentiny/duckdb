@@ -45,6 +45,20 @@ struct ARTIndexScanState : public IndexScanState {
 	ARTScanRange trailing_range;
 };
 
+struct ARTPrefixScanState {
+	//! Sorted, deduplicated keys per prefix column.
+	vector<vector<ARTKey>> prefix_keys;
+	//! Trailing range bounds, empty if unbounded.
+	ARTKey lower_key;
+	ARTKey upper_key;
+	bool lower_inclusive = false;
+	bool upper_inclusive = false;
+	//! The current prefix, and the bounds concatenated to it.
+	unsafe_vector<data_t> prefix_buf;
+	unsafe_vector<data_t> lower_buf;
+	unsafe_vector<data_t> upper_buf;
+};
+
 //===--------------------------------------------------------------------===//
 // ART
 //===--------------------------------------------------------------------===//
@@ -176,6 +190,9 @@ unique_ptr<IndexScanState> ART::InitializeScan(vector<vector<Value>> prefix_valu
 		throw InternalException("ART scan predicates must match at least one and at most all index columns");
 	}
 	for (idx_t col_idx = 0; col_idx < prefix_values.size(); col_idx++) {
+		if (prefix_values[col_idx].empty()) {
+			throw InternalException("ART scan value lists must not be empty");
+		}
 		for (const auto &value : prefix_values[col_idx]) {
 			if (value.IsNull() || value.type() != logical_types[col_idx]) {
 				throw InternalException("ART scan keys must be non-NULL and have the index's logical types");
@@ -720,57 +737,56 @@ ARTSearchResult ART::SearchCloseRange(const ARTKey &lower_bound, const ARTKey &u
 	           : ARTSearchResult::CAPACITY_EXCEEDED;
 }
 
-ARTSearchResult ART::ScanPrefix(const ARTKey &prefix, const ARTKey &lower_key, const ARTKey &upper_key,
-                                const ARTScanRange &range, unsafe_vector<data_t> &lower_buf,
-                                unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const {
-	if (!range.HasBounds()) {
-		return SearchEqual(prefix, row_ids);
+static ARTKey ConcatKeys(const ARTKey &prefix, const ARTKey &suffix, unsafe_vector<data_t> &buf) {
+	if (prefix.Empty()) {
+		return suffix;
 	}
-	auto concat = [](const ARTKey &pfx, const ARTKey &bound, unsafe_vector<data_t> &buf) {
-		if (pfx.Empty()) {
-			return bound;
-		}
-		buf.resize(pfx.len + bound.len);
-		memcpy(buf.data(), pfx.data, pfx.len);
-		memcpy(buf.data() + pfx.len, bound.data, bound.len);
-		return ARTKey(buf.data(), buf.size());
-	};
-	if (!lower_key.Empty() && !upper_key.Empty()) {
-		auto lo = concat(prefix, lower_key, lower_buf);
-		auto hi = concat(prefix, upper_key, upper_buf);
-		return SearchCloseRange(lo, hi, range.lower_inclusive, range.upper_inclusive, row_ids);
+	if (suffix.Empty()) {
+		return prefix;
 	}
-	if (!lower_key.Empty()) {
-		auto lo = concat(prefix, lower_key, lower_buf);
-		return prefix.Empty() ? SearchGreater(lo, range.lower_inclusive, row_ids)
-		                      : SearchCloseRange(lo, prefix, range.lower_inclusive, true, row_ids);
-	}
-	auto hi = concat(prefix, upper_key, upper_buf);
-	return prefix.Empty() ? SearchLess(hi, range.upper_inclusive, row_ids)
-	                      : SearchCloseRange(prefix, hi, true, range.upper_inclusive, row_ids);
+	buf.resize(prefix.len + suffix.len);
+	memcpy(buf.data(), prefix.data, prefix.len);
+	memcpy(buf.data() + prefix.len, suffix.data, suffix.len);
+	return ARTKey(buf.data(), buf.size());
 }
 
-ARTSearchResult ART::ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_keys, const idx_t col_idx,
-                                         const ARTKey &lower_key, const ARTKey &upper_key, const ARTScanRange &range,
-                                         unsafe_vector<data_t> &prefix_buf, unsafe_vector<data_t> &lower_buf,
-                                         unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const {
+ARTSearchResult ART::ScanPrefix(ARTPrefixScanState &scan, RowIdVectorOutput &row_ids) const {
+	ARTKey prefix(scan.prefix_buf.data(), scan.prefix_buf.size());
+	if (scan.lower_key.Empty() && scan.upper_key.Empty()) {
+		return SearchEqual(prefix, row_ids);
+	}
+	// A missing bound falls back to the prefix (inclusive), or to no bound if the prefix is empty.
+	auto lower = ConcatKeys(prefix, scan.lower_key, scan.lower_buf);
+	auto upper = ConcatKeys(prefix, scan.upper_key, scan.upper_buf);
+	const auto lower_inclusive = scan.lower_key.Empty() || scan.lower_inclusive;
+	const auto upper_inclusive = scan.upper_key.Empty() || scan.upper_inclusive;
+	if (lower.Empty()) {
+		return SearchLess(upper, upper_inclusive, row_ids);
+	}
+	if (upper.Empty()) {
+		return SearchGreater(lower, lower_inclusive, row_ids);
+	}
+	return SearchCloseRange(lower, upper, lower_inclusive, upper_inclusive, row_ids);
+}
+
+ARTSearchResult ART::ScanPrefixRecursive(ARTPrefixScanState &scan, const idx_t col_idx,
+                                         RowIdVectorOutput &row_ids) const {
+	if (col_idx == scan.prefix_keys.size()) {
+		return ScanPrefix(scan, row_ids);
+	}
+	auto &prefix_buf = scan.prefix_buf;
 	const auto base_len = prefix_buf.size();
-	for (const auto &col_key : prefix_keys[col_idx]) {
+	const auto next_col_has_multiple_keys =
+	    col_idx + 1 < scan.prefix_keys.size() && scan.prefix_keys[col_idx + 1].size() > 1;
+	for (const auto &col_key : scan.prefix_keys[col_idx]) {
 		prefix_buf.resize(base_len + col_key.len);
 		memcpy(prefix_buf.data() + base_len, col_key.data, col_key.len);
-		ARTSearchResult res;
-		if (col_idx + 1 == prefix_keys.size()) {
-			ARTKey prefix(prefix_buf.data(), prefix_buf.size());
-			res = ScanPrefix(prefix, lower_key, upper_key, range, lower_buf, upper_buf, row_ids);
-		} else {
-			if (prefix_keys[col_idx + 1].size() > 1 &&
-			    !ARTOperator::Lookup(*this, root_ptr, ARTKey(prefix_buf.data(), prefix_buf.size()), 0)) {
-				continue;
-			}
-			res = ScanPrefixRecursive(prefix_keys, col_idx + 1, lower_key, upper_key, range, prefix_buf, lower_buf,
-			                          upper_buf, row_ids);
+		// Skip a missing prefix before expanding it by each key of the next column.
+		if (next_col_has_multiple_keys &&
+		    !ARTOperator::Lookup(*this, root_ptr, ARTKey(prefix_buf.data(), prefix_buf.size()), 0)) {
+			continue;
 		}
-		if (res == ARTSearchResult::CAPACITY_EXCEEDED) {
+		if (ScanPrefixRecursive(scan, col_idx + 1, row_ids) == ARTSearchResult::CAPACITY_EXCEEDED) {
 			return ARTSearchResult::CAPACITY_EXCEEDED;
 		}
 	}
@@ -788,67 +804,34 @@ bool ART::Scan(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 
 ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 	const auto &scan_state = state.Cast<ARTIndexScanState>();
-	bool single_prefix = true;
-	for (const auto &values : scan_state.prefix_values) {
-		if (values.empty()) {
-			return ARTSearchResult::COMPLETED;
-		}
-		if (values.size() > 1) {
-			single_prefix = false;
-		}
-	}
-	const auto &range = scan_state.trailing_range;
 	ArenaAllocator arena(Allocator::Get(db));
-	const ARTKey lower_key = range.lower.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, range.lower, storage_version);
-	const ARTKey upper_key = range.upper.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, range.upper, storage_version);
-
-	unsafe_vector<data_t> lower_buf;
-	unsafe_vector<data_t> upper_buf;
-	if (single_prefix) {
-		ARTKey prefix;
-		if (!scan_state.prefix_values.empty()) {
-			prefix = ARTKey::CreateKey(arena, scan_state.prefix_values[0][0], storage_version);
-			for (idx_t col_idx = 1; col_idx < scan_state.prefix_values.size(); col_idx++) {
-				prefix.Concat(arena, ARTKey::CreateKey(arena, scan_state.prefix_values[col_idx][0], storage_version));
-			}
-		}
-		IndexLock guard(*this);
-		if (!root_ptr.HasMetadata()) {
-			return ARTSearchResult::COMPLETED;
-		}
-		return ScanPrefix(prefix, lower_key, upper_key, range, lower_buf, upper_buf, row_ids);
-	}
-	vector<vector<ARTKey>> prefix_keys;
-	prefix_keys.reserve(scan_state.prefix_values.size());
-	idx_t max_prefix_len = 0;
+	ARTPrefixScanState scan;
+	scan.prefix_keys.reserve(scan_state.prefix_values.size());
 	for (const auto &values : scan_state.prefix_values) {
 		vector<ARTKey> keys;
 		keys.reserve(values.size());
-		idx_t max_col_len = 0;
 		for (const auto &value : values) {
 			keys.push_back(ARTKey::CreateKey(arena, value, storage_version));
-			max_col_len = MaxValue(max_col_len, keys.back().len);
 		}
-		if (keys.size() > 1) {
-			std::sort(keys.begin(), keys.end(), [](const ARTKey &a, const ARTKey &b) { return b > a; });
-			keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-		}
-		max_prefix_len += max_col_len;
-		prefix_keys.push_back(std::move(keys));
+		std::sort(keys.begin(), keys.end(), [](const ARTKey &a, const ARTKey &b) { return b > a; });
+		keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+		scan.prefix_keys.push_back(std::move(keys));
 	}
-	unsafe_vector<data_t> prefix_buf;
-	prefix_buf.reserve(max_prefix_len);
-	if (!lower_key.Empty()) {
-		lower_buf.reserve(max_prefix_len + lower_key.len);
+	const auto &range = scan_state.trailing_range;
+	if (!range.lower.IsNull()) {
+		scan.lower_key = ARTKey::CreateKey(arena, range.lower, storage_version);
+		scan.lower_inclusive = range.lower_inclusive;
 	}
-	if (!upper_key.Empty()) {
-		upper_buf.reserve(max_prefix_len + upper_key.len);
+	if (!range.upper.IsNull()) {
+		scan.upper_key = ARTKey::CreateKey(arena, range.upper, storage_version);
+		scan.upper_inclusive = range.upper_inclusive;
 	}
+
 	IndexLock guard(*this);
 	if (!root_ptr.HasMetadata()) {
 		return ARTSearchResult::COMPLETED;
 	}
-	return ScanPrefixRecursive(prefix_keys, 0, lower_key, upper_key, range, prefix_buf, lower_buf, upper_buf, row_ids);
+	return ScanPrefixRecursive(scan, 0, row_ids);
 }
 
 //===--------------------------------------------------------------------===//

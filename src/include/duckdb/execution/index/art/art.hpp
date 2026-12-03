@@ -30,6 +30,7 @@ class RowIdVectorOutput;
 class FixedSizeAllocator;
 
 struct ARTIndexScanState;
+struct ARTPrefixScanState;
 
 struct ARTScanRange {
 	Value lower;
@@ -208,13 +209,8 @@ private:
 	static uint8_t GetAllocatorCount(ARTSerializationFormat format);
 
 	ARTSearchResult ScanInternal(IndexScanState &state, RowIdVectorOutput &row_ids) const;
-	ARTSearchResult ScanPrefix(const ARTKey &prefix, const ARTKey &lower_key, const ARTKey &upper_key,
-	                           const ARTScanRange &range, unsafe_vector<data_t> &lower_buf,
-	                           unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const;
-	ARTSearchResult ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_keys, idx_t col_idx,
-	                                    const ARTKey &lower_key, const ARTKey &upper_key, const ARTScanRange &range,
-	                                    unsafe_vector<data_t> &prefix_buf, unsafe_vector<data_t> &lower_buf,
-	                                    unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const;
+	ARTSearchResult ScanPrefix(ARTPrefixScanState &scan, RowIdVectorOutput &row_ids) const;
+	ARTSearchResult ScanPrefixRecursive(ARTPrefixScanState &scan, idx_t col_idx, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult SearchEqual(const ARTKey &key, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult SearchGreater(const ARTKey &key, bool equal, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult SearchLess(const ARTKey &upper_bound, bool equal, RowIdVectorOutput &row_ids) const;

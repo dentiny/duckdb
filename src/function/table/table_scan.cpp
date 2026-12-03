@@ -923,6 +923,18 @@ struct ComparisonCondition {
 	Value constant;
 };
 
+//! Restricts the candidate key values to values. The first restriction sets them.
+static void IntersectValues(vector<Value> values, bool &has_values, value_set_t &in_values) {
+	value_set_t result;
+	for (auto &value : values) {
+		if (!has_values || in_values.find(value) != in_values.end()) {
+			result.insert(std::move(value));
+		}
+	}
+	in_values = std::move(result);
+	has_values = true;
+}
+
 static void CollectValuesAndComparisonsFromExpression(const Expression &expr, const Expression &target_expr,
                                                       const LogicalType &key_type, bool &has_values,
                                                       value_set_t &in_values,
@@ -934,34 +946,21 @@ static void CollectValuesAndComparisonsFromExpression(const Expression &expr, co
 		if (children.empty() || !children[0]->Equals(target_expr)) {
 			return;
 		}
-		// Check every child before inserting so a skipped conjunct does not leave a partial IN list behind.
+		vector<Value> values;
 		for (idx_t i = 1; i < children.size(); i++) {
 			if (children[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 				return;
 			}
 			auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
-			if (!value.IsNull() && value.type() != key_type) {
+			if (value.IsNull()) {
+				continue;
+			}
+			if (value.type() != key_type) {
 				return;
 			}
+			values.push_back(value);
 		}
-		if (!has_values) {
-			for (idx_t i = 1; i < children.size(); i++) {
-				auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
-				if (!value.IsNull()) {
-					in_values.insert(value);
-				}
-			}
-			has_values = true;
-		} else if (!in_values.empty()) {
-			value_set_t intersection;
-			for (idx_t i = 1; i < children.size(); i++) {
-				auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
-				if (!value.IsNull() && in_values.find(value) != in_values.end()) {
-					intersection.insert(value);
-				}
-			}
-			in_values = std::move(intersection);
-		}
+		IntersectValues(std::move(values), has_values, in_values);
 		return;
 	}
 	if (BoundComparisonExpression::IsComparison(expr)) {
@@ -984,15 +983,7 @@ static void CollectValuesAndComparisonsFromExpression(const Expression &expr, co
 		// IS NOT DISTINCT FROM a non-NULL constant selects the same rows as equality.
 		if (comparison_type == ExpressionType::COMPARE_EQUAL ||
 		    comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-			if (!has_values) {
-				in_values.insert(std::move(val));
-				has_values = true;
-			} else if (in_values.find(val) == in_values.end()) {
-				in_values.clear();
-			} else if (in_values.size() > 1) {
-				in_values.clear();
-				in_values.insert(std::move(val));
-			}
+			IntersectValues({std::move(val)}, has_values, in_values);
 			return;
 		}
 		comparisons.push_back({comparison_type, std::move(val)});
@@ -1173,9 +1164,11 @@ static optional_idx TryGetSingleColumnOrdinal(const Expression &index_expr) {
 }
 
 //! Initializes a scan on a prefix of the ART's expressions (equality/IN values plus an optional trailing range).
+//! Returns nullptr and sets matches_no_rows if the filters on a key column are contradictory.
 static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
                                                        const TableFunctionInitInput &input,
-                                                       const TableFilterSet &filter_set, idx_t max_count) {
+                                                       const TableFilterSet &filter_set, idx_t max_count,
+                                                       bool &matches_no_rows) {
 	if (max_count == 0) {
 		return nullptr;
 	}
@@ -1216,7 +1209,8 @@ static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART
 		ARTScanRange range;
 		auto kind = ExtractColumnPredicate(*expr_filter.expr, target_expr, key_types[expr_idx], values, range);
 		if (kind == ColumnPredicateKind::EMPTY) {
-			return art->InitializeScan(vector<vector<Value>>(1), ARTScanRange());
+			matches_no_rows = true;
+			return nullptr;
 		}
 		if (kind == ColumnPredicateKind::VALUES) {
 			if (values.size() > max_count / prefix_count) {
@@ -1242,7 +1236,11 @@ static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART
 static bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
                          const TableFilterSet &filter_set, idx_t max_count, RowIdVectorOutput &row_ids) {
 	row_ids.Reset();
-	auto scan_state = TryInitializeARTScan(art, column_list, input, filter_set, max_count);
+	bool matches_no_rows = false;
+	auto scan_state = TryInitializeARTScan(art, column_list, input, filter_set, max_count, matches_no_rows);
+	if (matches_no_rows) {
+		return true;
+	}
 	if (!scan_state) {
 		return false;
 	}

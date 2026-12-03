@@ -1,8 +1,8 @@
-# name: test/sql/index/art/scan/test_art_compound_equality_scan.test
+# name: test/sql/index/art/scan/test_art_compound_scan.test
 # description: Index scans on compound ARTs with equality, IN, prefix, and trailing range filters.
 # group: [scan]
 
-load __TEST_DIR__/test_art_compound_equality_scan.db
+load __TEST_DIR__/test_art_compound_scan.db
 
 # The generated column shifts the logical indexes of the ART columns away from their physical indexes.
 
