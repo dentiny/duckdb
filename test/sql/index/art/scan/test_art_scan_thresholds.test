@@ -49,3 +49,30 @@ query II
 EXPLAIN ANALYZE SELECT i FROM integers WHERE i = 4242;
 ----
 analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+# An IN list with more keys than the maximum count does not use the ART, even if fewer rows match.
+
+statement ok
+CREATE TABLE uniq(i INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO uniq SELECT range FROM range(10000);
+
+statement ok
+SET index_scan_max_count = 2;
+
+query II
+EXPLAIN ANALYZE SELECT i FROM uniq WHERE i IN (1, 2);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+EXPLAIN ANALYZE SELECT i FROM uniq WHERE i IN (1, 2, 20000);
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT i FROM uniq WHERE i IN (1, 2, 20000) ORDER BY i;
+----
+1
+2

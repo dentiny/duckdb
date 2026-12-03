@@ -1052,31 +1052,6 @@ static bool ExtractValuesFromExpression(const Expression &expr, const LogicalTyp
 	return !values.empty();
 }
 
-static unique_ptr<IndexScanState> TryInitializeIndexScan(const IndexReadHandle<ART> &art, const Expression &index_expr,
-                                                         const ColumnDefinition &col, const TableFilter &filter,
-                                                         ProjectionIndex storage_index) {
-	auto &expr_filter = ExpressionFilter::GetExpressionFilter(filter, "TryInitializeIndexScan");
-	ColumnBinding binding(TableIndex(0), storage_index);
-	BoundColumnRefExpression bound_ref(col.Name(), col.Type(), binding);
-
-	vector<Value> values;
-	if (!bound_ref.Equals(index_expr) || !ExtractValuesFromExpression(*expr_filter.expr, col.Type(), values)) {
-		auto filter_expr = expr_filter.ToExpression(bound_ref);
-		return art->TryInitializeScan(index_expr, *filter_expr);
-	}
-	if (values.size() == 1) {
-		auto filter_expr = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, bound_ref.Copy(),
-		                                                     make_uniq<BoundConstantExpression>(values[0]));
-		return art->TryInitializeScan(index_expr, *filter_expr);
-	}
-	auto key_columns = make_uniq<DataChunk>();
-	key_columns->Initialize(Allocator::DefaultAllocator(), {col.Type()}, values.size());
-	for (auto &value : values) {
-		key_columns->data[0].Append(value);
-	}
-	return art->InitializeBatchScan(std::move(key_columns));
-}
-
 //! Returns the position of the column in the scan input, or an invalid index if the scan does not read it.
 static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, const ColumnDefinition &col) {
 	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
@@ -1087,11 +1062,11 @@ static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, c
 	return ProjectionIndex();
 }
 
-//! Initializes a batch scan of a compound ART if every ART column has an equality or IN filter.
-static unique_ptr<IndexScanState> TryInitializeCompoundIndexScan(const IndexReadHandle<ART> &art,
-                                                                 const ColumnList &column_list,
-                                                                 const TableFunctionInitInput &input,
-                                                                 const TableFilterSet &filter_set, idx_t max_count) {
+//! Initializes a batch scan of the ART if every ART column has an equality or IN filter.
+static unique_ptr<IndexScanState> TryInitializeEqualityScan(const IndexReadHandle<ART> &art,
+                                                            const ColumnList &column_list,
+                                                            const TableFunctionInitInput &input,
+                                                            const TableFilterSet &filter_set, idx_t max_count) {
 	auto &indexed_columns = art->GetColumnIds();
 	auto &key_types = art->GetLogicalTypes();
 	vector<vector<Value>> column_values;
@@ -1112,7 +1087,7 @@ static unique_ptr<IndexScanState> TryInitializeCompoundIndexScan(const IndexRead
 		if (!filter) {
 			return nullptr;
 		}
-		auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeCompoundIndexScan");
+		auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeEqualityScan");
 		vector<Value> values;
 		if (!ExtractValuesFromExpression(*expr_filter.expr, key_types[expr_idx], values)) {
 			return nullptr;
@@ -1139,16 +1114,12 @@ static unique_ptr<IndexScanState> TryInitializeCompoundIndexScan(const IndexRead
 	return art->InitializeBatchScan(std::move(key_columns));
 }
 
-//! Initializes a scan of the ART with the filters on its columns, or returns nullptr if they cannot use it.
-static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
-                                                       const TableFunctionInitInput &input,
-                                                       const TableFilterSet &filter_set, idx_t max_count) {
-	if (art->UnboundExpressionCount() > 1) {
-		return TryInitializeCompoundIndexScan(art, column_list, input, filter_set, max_count);
-	}
-
+//! Initializes a scan of a single-expression ART with the filter on its column, e.g., a range scan.
+static unique_ptr<IndexScanState> TryInitializeRangeScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
+                                                         const TableFunctionInitInput &input,
+                                                         const TableFilterSet &filter_set) {
 	auto index_expr = art->CopyUnboundExpression(0);
-	auto indexed_columns = art->GetColumnIds();
+	auto &indexed_columns = art->GetColumnIds();
 
 	// NOTE: We do not push down multi-column filters, e.g., 42 = a + b.
 	if (indexed_columns.size() != 1) {
@@ -1176,7 +1147,21 @@ static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART
 	if (!filter) {
 		return nullptr;
 	}
-	return TryInitializeIndexScan(art, *index_expr, col, *filter, storage_index);
+	auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeRangeScan");
+	BoundColumnRefExpression bound_ref(col.Name(), col.Type(), ColumnBinding(TableIndex(0), storage_index));
+	auto filter_expr = expr_filter.ToExpression(bound_ref);
+	return art->TryInitializeScan(*index_expr, *filter_expr);
+}
+
+//! Initializes a scan of the ART with the filters on its columns, or returns nullptr if they cannot use it.
+static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
+                                                       const TableFunctionInitInput &input,
+                                                       const TableFilterSet &filter_set, idx_t max_count) {
+	auto scan_state = TryInitializeEqualityScan(art, column_list, input, filter_set, max_count);
+	if (scan_state || art->UnboundExpressionCount() != 1) {
+		return scan_state;
+	}
+	return TryInitializeRangeScan(art, column_list, input, filter_set);
 }
 
 static bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
