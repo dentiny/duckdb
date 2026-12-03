@@ -1088,7 +1088,7 @@ static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, c
 static unique_ptr<IndexScanState> TryInitializeCompoundIndexScan(const IndexReadHandle<ART> &art,
                                                                  const ColumnList &column_list,
                                                                  const TableFunctionInitInput &input,
-                                                                 TableFilterSet &filter_set, idx_t max_count) {
+                                                                 const TableFilterSet &filter_set, idx_t max_count) {
 	auto &indexed_columns = art->GetColumnIds();
 	auto &key_types = art->GetLogicalTypes();
 	vector<vector<Value>> column_values;
@@ -1138,8 +1138,8 @@ static unique_ptr<IndexScanState> TryInitializeCompoundIndexScan(const IndexRead
 
 //! Initializes a scan of the ART with the filters on its columns, or returns nullptr if they cannot use it.
 static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
-                                                       const TableFunctionInitInput &input, TableFilterSet &filter_set,
-                                                       idx_t max_count) {
+                                                       const TableFunctionInitInput &input,
+                                                       const TableFilterSet &filter_set, idx_t max_count) {
 	if (art->UnboundExpressionCount() > 1) {
 		return TryInitializeCompoundIndexScan(art, column_list, input, filter_set, max_count);
 	}
@@ -1177,7 +1177,7 @@ static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART
 }
 
 static bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
-                         TableFilterSet &filter_set, idx_t max_count, RowIdVectorOutput &row_ids) {
+                         const TableFilterSet &filter_set, idx_t max_count, RowIdVectorOutput &row_ids) {
 	row_ids.Reset();
 	auto scan_state = TryInitializeARTScan(art, column_list, input, filter_set, max_count);
 	if (!scan_state) {
