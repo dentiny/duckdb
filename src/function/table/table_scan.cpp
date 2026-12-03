@@ -9,6 +9,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -28,6 +29,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -36,7 +38,6 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
-#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/parallel/async_result.hpp"
@@ -922,28 +923,46 @@ struct ComparisonCondition {
 	Value constant;
 };
 
-static bool CollectValuesAndComparisonsFromExpression(const Expression &expr, value_set_t &in_values,
+static void CollectValuesAndComparisonsFromExpression(const Expression &expr, const LogicalType &key_type,
+                                                      bool &has_values, value_set_t &in_values,
                                                       vector<ComparisonCondition> &comparisons) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
 	    expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		auto &op = expr.Cast<BoundOperatorExpression>();
 		auto &children = op.GetChildren();
 		if (children.empty() || children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			return false;
+			return;
 		}
-		// Check every child before inserting, a skipped conjunct must not leave a partial IN list behind.
+		// Check every child before inserting so a skipped conjunct does not leave a partial IN list behind.
 		for (idx_t i = 1; i < children.size(); i++) {
 			if (children[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-				return false;
+				return;
+			}
+			auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
+			if (!value.IsNull() && value.type() != key_type) {
+				return;
 			}
 		}
+		value_set_t child_values;
 		for (idx_t i = 1; i < children.size(); i++) {
 			auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
 			if (!value.IsNull()) {
-				in_values.insert(value);
+				child_values.insert(value);
 			}
 		}
-		return true;
+		if (!has_values) {
+			in_values = std::move(child_values);
+			has_values = true;
+		} else {
+			for (auto it = in_values.begin(); it != in_values.end();) {
+				if (child_values.find(*it) == child_values.end()) {
+					it = in_values.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+		return;
 	}
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &comp = expr.Cast<BoundFunctionExpression>();
@@ -959,40 +978,69 @@ static bool CollectValuesAndComparisonsFromExpression(const Expression &expr, va
 			val = left.Cast<BoundConstantExpression>().GetValue();
 			comparison_type = FlipComparisonExpression(comparison_type);
 		} else {
-			return false;
+			return;
 		}
-		if (val.IsNull()) {
-			return false;
+		if (val.IsNull() || val.type() != key_type) {
+			return;
 		}
 		// IS NOT DISTINCT FROM a non-NULL constant selects the same rows as equality.
 		if (comparison_type == ExpressionType::COMPARE_EQUAL ||
 		    comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-			in_values.insert(val);
+			if (!has_values) {
+				in_values.insert(val);
+				has_values = true;
+			} else if (in_values.find(val) == in_values.end()) {
+				in_values.clear();
+			} else if (in_values.size() > 1) {
+				in_values.clear();
+				in_values.insert(val);
+			}
 		}
 		comparisons.push_back({comparison_type, std::move(val)});
-		return true;
+		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
 	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 		// The index scan applies all filters to the fetched rows, so a conjunct without key values can be skipped.
 		auto &conj = expr.Cast<BoundConjunctionExpression>();
 		for (auto &child : conj.GetChildren()) {
-			CollectValuesAndComparisonsFromExpression(*child, in_values, comparisons);
+			CollectValuesAndComparisonsFromExpression(*child, key_type, has_values, in_values, comparisons);
 		}
-		return true;
+		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
+		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN &&
+		    BoundBetweenExpression::HasValidBindData(func)) {
+			auto &input = BoundBetweenExpression::Input(func);
+			auto &lower = BoundBetweenExpression::LowerBound(func);
+			auto &upper = BoundBetweenExpression::UpperBound(func);
+			if (input.GetExpressionClass() != ExpressionClass::BOUND_REF ||
+			    lower.GetExpressionType() != ExpressionType::VALUE_CONSTANT ||
+			    upper.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+				return;
+			}
+			auto &lower_val = lower.Cast<BoundConstantExpression>().GetValue();
+			auto &upper_val = upper.Cast<BoundConstantExpression>().GetValue();
+			if (lower_val.IsNull() || upper_val.IsNull()) {
+				return;
+			}
+			if (lower_val.type() == key_type) {
+				comparisons.push_back({BoundBetweenExpression::LowerComparisonType(func), lower_val});
+			}
+			if (upper_val.type() == key_type) {
+				comparisons.push_back({BoundBetweenExpression::UpperComparisonType(func), upper_val});
+			}
+			return;
+		}
 		if (ExpressionFilter::IsRootOptionalExpression(func)) {
 			auto optional_child = ExpressionFilter::GetOptionalFilterChild(func);
-			return !optional_child ||
-			       CollectValuesAndComparisonsFromExpression(*optional_child, in_values, comparisons);
-		}
-		if (TableFilterFunctions::IsTableFilterFunction(func.Function())) {
-			return true;
+			if (optional_child) {
+				CollectValuesAndComparisonsFromExpression(*optional_child, key_type, has_values, in_values,
+				                                          comparisons);
+			}
 		}
 	}
-	return false;
 }
 
 //! Check if a value qualifies against all extracted comparison conditions.
@@ -1034,50 +1082,133 @@ static bool ValueQualifies(const Value &value, const vector<ComparisonCondition>
 	return true;
 }
 
-static bool ExtractValuesFromExpression(const Expression &expr, const LogicalType &key_type, vector<Value> &values) {
-	value_set_t in_values;
-	vector<ComparisonCondition> comparisons;
-	if (!CollectValuesAndComparisonsFromExpression(expr, in_values, comparisons) || in_values.empty()) {
+//! Expands a bounded integral range (such as a dense integer IN list rewritten to >= and <=) up to max_values.
+static bool TryExpandIntegralRange(const LogicalType &key_type, const vector<ComparisonCondition> &comparisons,
+                                   idx_t max_values, vector<Value> &values) {
+	if (!key_type.IsIntegral() || key_type.id() == LogicalTypeId::UHUGEINT || max_values == 0) {
 		return false;
 	}
-	for (const auto &value : in_values) {
-		if (!ValueQualifies(value, comparisons)) {
-			continue;
+	bool has_lower = false;
+	bool has_upper = false;
+	hugeint_t low = NumericLimits<hugeint_t>::Minimum();
+	hugeint_t high = NumericLimits<hugeint_t>::Maximum();
+	for (const auto &comp : comparisons) {
+		auto val = comp.constant.GetValue<hugeint_t>();
+		switch (comp.type) {
+		case ExpressionType::COMPARE_GREATERTHAN:
+			if (val == NumericLimits<hugeint_t>::Maximum()) {
+				return false;
+			}
+			val += 1;
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			if (!has_lower || val > low) {
+				low = val;
+				has_lower = true;
+			}
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+			if (val == NumericLimits<hugeint_t>::Minimum()) {
+				return false;
+			}
+			val -= 1;
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			if (!has_upper || val < high) {
+				high = val;
+				has_upper = true;
+			}
+			break;
+		default:
+			break;
 		}
-		if (value.type() != key_type) {
-			return false;
+	}
+	if (!has_lower || !has_upper || low > high) {
+		return false;
+	}
+	uint64_t span_upper = static_cast<uint64_t>(high.upper) - static_cast<uint64_t>(low.upper);
+	uint64_t span_lower = high.lower - low.lower;
+	if (high.lower < low.lower) {
+		span_upper--;
+	}
+	if (span_upper != 0 || span_lower >= max_values) {
+		return false;
+	}
+	const bool has_alias = key_type.HasAlias();
+	values.reserve(span_lower + 1);
+	for (idx_t i = 0; i <= span_lower; i++) {
+		auto value = Value::Numeric(key_type, low);
+		if (has_alias) {
+			value = value.WithType(key_type);
 		}
-		values.push_back(value);
+		if (ValueQualifies(value, comparisons)) {
+			values.push_back(std::move(value));
+		}
+		if (i < span_lower) {
+			low += 1;
+		}
 	}
 	return !values.empty();
+}
+
+static bool ExtractValuesFromExpression(const Expression &expr, const LogicalType &key_type, idx_t max_values,
+                                        bool allow_integral_range, vector<Value> &values) {
+	bool has_values = false;
+	value_set_t in_values;
+	vector<ComparisonCondition> comparisons;
+	CollectValuesAndComparisonsFromExpression(expr, key_type, has_values, in_values, comparisons);
+	if (has_values) {
+		for (const auto &value : in_values) {
+			if (ValueQualifies(value, comparisons)) {
+				values.push_back(value);
+			}
+		}
+		return !values.empty();
+	}
+	if (allow_integral_range && !comparisons.empty()) {
+		return TryExpandIntegralRange(key_type, comparisons, max_values, values);
+	}
+	return false;
 }
 
 //! Returns the position of the column in the scan input, or an invalid index if the scan does not read it.
 static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, const ColumnDefinition &col) {
 	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
-		if (input.column_indexes[i].ToLogical() == col.Logical()) {
+		auto &column_index = input.column_indexes[i];
+		if (column_index.IsVirtualColumn() || column_index.HasChildren()) {
+			continue;
+		}
+		if (column_index.ToLogical() == col.Logical()) {
 			return ProjectionIndex(i);
 		}
 	}
 	return ProjectionIndex();
 }
 
-//! Initializes a batch scan of the ART if every ART column has an equality or IN filter.
+//! Initializes a batch scan of the ART if every ART column has an equality, IN, or bounded integral range filter.
 static unique_ptr<IndexScanState> TryInitializeEqualityScan(const IndexReadHandle<ART> &art,
                                                             const ColumnList &column_list,
                                                             const TableFunctionInitInput &input,
                                                             const TableFilterSet &filter_set, idx_t max_count) {
+	if (max_count == 0) {
+		return nullptr;
+	}
 	auto &indexed_columns = art->GetColumnIds();
 	auto &key_types = art->GetLogicalTypes();
+	const auto expr_count = art->UnboundExpressionCount();
+	// Only expand bounded integral ranges on compound ARTs; single-column ARTs use the native range scan.
+	const bool allow_integral_range = expr_count > 1;
 	vector<vector<Value>> column_values;
+	column_values.reserve(expr_count);
 	idx_t key_count = 1;
-	for (idx_t expr_idx = 0; expr_idx < art->UnboundExpressionCount(); expr_idx++) {
-		auto index_expr = art->CopyUnboundExpression(expr_idx);
-		if (index_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+	for (idx_t expr_idx = 0; expr_idx < expr_count; expr_idx++) {
+		D_ASSERT(art->unbound_expressions[expr_idx]);
+		auto &index_expr = *art->unbound_expressions[expr_idx];
+		if (index_expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			return nullptr;
 		}
 		// The binding is an ordinal into indexed_columns, not necessarily the order of the index expressions.
-		auto &colref = index_expr->Cast<BoundColumnRefExpression>();
+		auto &colref = index_expr.Cast<BoundColumnRefExpression>();
 		auto &col = column_list.GetColumn(PhysicalIndex(indexed_columns[colref.Binding().column_index]));
 		auto storage_index = GetScanColumnIndex(input, col);
 		if (!storage_index.IsValid()) {
@@ -1089,25 +1220,33 @@ static unique_ptr<IndexScanState> TryInitializeEqualityScan(const IndexReadHandl
 		}
 		auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeEqualityScan");
 		vector<Value> values;
-		if (!ExtractValuesFromExpression(*expr_filter.expr, key_types[expr_idx], values)) {
+		auto max_values = max_count / key_count;
+		if (!ExtractValuesFromExpression(*expr_filter.expr, key_types[expr_idx], max_values, allow_integral_range,
+		                                 values)) {
 			return nullptr;
 		}
-		// Bound the number of keys by max_count before generating them.
-		if (values.size() > max_count / key_count) {
+		if (values.size() > max_values) {
 			return nullptr;
 		}
 		key_count *= values.size();
 		column_values.push_back(std::move(values));
 	}
 
-	// Append the cartesian product of the column values.
+	if (column_values.size() == 1 && column_values[0].size() == 1) {
+		auto &index_expr = *art->unbound_expressions[0];
+		auto filter_expr = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, index_expr.Copy(),
+		                                                     make_uniq<BoundConstantExpression>(column_values[0][0]));
+		return art->TryInitializeScan(index_expr, *filter_expr);
+	}
+
+	// Append the cartesian product with the leading ART column varying slowest for locality.
 	auto key_columns = make_uniq<DataChunk>();
 	key_columns->Initialize(Allocator::DefaultAllocator(), key_types, key_count);
 	for (idx_t key_idx = 0; key_idx < key_count; key_idx++) {
 		idx_t remainder = key_idx;
-		for (idx_t col_idx = 0; col_idx < column_values.size(); col_idx++) {
-			auto &values = column_values[col_idx];
-			key_columns->data[col_idx].Append(values[remainder % values.size()]);
+		for (idx_t col_idx = column_values.size(); col_idx > 0; col_idx--) {
+			auto &values = column_values[col_idx - 1];
+			key_columns->data[col_idx - 1].Append(values[remainder % values.size()]);
 			remainder /= values.size();
 		}
 	}
