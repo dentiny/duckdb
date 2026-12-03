@@ -1,0 +1,213 @@
+# name: test/sql/index/art/scan/test_art_compound_equality_scan.test
+# description: Index scans on compound ARTs with an equality or IN filter on every ART column.
+# group: [scan]
+
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER, s VARCHAR, PRIMARY KEY (b, a));
+
+statement ok
+INSERT INTO t SELECT i // 10, i % 10, 'v' || i FROM range(10000) r(i);
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+v53
+
+query I
+SELECT s FROM t WHERE b = 3 AND a = 5;
+----
+v53
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND b IN (1, 3, 4);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7) AND b IN (1, 3, 4) ORDER BY s;
+----
+v51
+v53
+v54
+v71
+v73
+v74
+
+query I
+SELECT s FROM t WHERE a IN (5, NULL) AND b = 3;
+----
+v53
+
+statement ok
+PREPARE lookup AS SELECT s FROM t WHERE a = $1 AND b = $2;
+
+query I
+EXECUTE lookup(7, 1);
+----
+v71
+
+# The index scan applies the filters on other columns to the fetched rows.
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE a = 5 AND b = 3 AND s = 'v54';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM t WHERE a = 5 AND b = 3 AND s = 'v54';
+----
+0
+
+# Filters on a prefix of the ART columns, or a range on one of them, do not use the ART.
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT count(*) FROM t WHERE b = 3;
+----
+1000
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b > 7;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT s FROM t WHERE a = 5 AND b > 7 ORDER BY s;
+----
+v58
+v59
+
+# More key combinations than the maximum index scan count do not use the ART.
+
+statement ok
+SET index_scan_percentage = 0;
+
+statement ok
+SET index_scan_max_count = 3;
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND b IN (1, 3);
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7) AND b = 3 ORDER BY s;
+----
+v53
+v73
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7, 9) AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7, 9) AND b = 3 ORDER BY s;
+----
+v53
+v73
+v93
+
+statement ok
+RESET index_scan_percentage;
+
+statement ok
+RESET index_scan_max_count;
+
+# Transaction-local and deleted rows.
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (2000, 1, 'new');
+
+query I
+SELECT s FROM t WHERE a = 2000 AND b = 1;
+----
+new
+
+statement ok
+ROLLBACK;
+
+statement ok
+DELETE FROM t WHERE a = 5 AND b = 3;
+
+query I
+SELECT count(*) FROM t WHERE a = 5 AND b = 3;
+----
+0
+
+# A non-unique ART whose columns are in a different order than the table columns.
+
+statement ok
+CREATE TABLE u (x VARCHAR, y BIGINT, z INTEGER);
+
+statement ok
+INSERT INTO u SELECT 'k' || (i % 100), i % 7, i FROM range(10000) r(i);
+
+statement ok
+CREATE INDEX u_idx ON u (y, x);
+
+query II
+EXPLAIN ANALYZE SELECT z FROM u WHERE x = 'k5' AND y = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
+----
+15	73575
+
+# Three ART columns of mixed types, with IN lists of different lengths.
+
+statement ok
+CREATE TABLE w (id BIGINT, p VARCHAR, q INTEGER, r INTEGER, PRIMARY KEY (r, p, q));
+
+statement ok
+INSERT INTO w SELECT i, 'p' || (i % 3), (i // 3) % 10, i // 30 FROM range(3000) r(i);
+
+query II
+EXPLAIN ANALYZE SELECT id FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r = 7;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(id) FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r = 7;
+----
+6	1302
+
+# An ART on an expression does not use the compound scan.
+
+statement ok
+CREATE TABLE e (a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO e SELECT i // 10, i % 10 FROM range(10000) r(i);
+
+statement ok
+CREATE INDEX e_idx ON e ((a + 1), b);
+
+query II
+EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query II
+SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
+----
+5	3

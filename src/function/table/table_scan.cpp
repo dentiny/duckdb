@@ -1027,13 +1027,12 @@ static bool ValueQualifies(const Value &value, const vector<ComparisonCondition>
 	return true;
 }
 
-static bool ExtractValuesFromExpression(const Expression &expr, const LogicalType &key_type, DataChunk &key_columns) {
+static bool ExtractValuesFromExpression(const Expression &expr, const LogicalType &key_type, vector<Value> &values) {
 	value_set_t in_values;
 	vector<ComparisonCondition> comparisons;
 	if (!CollectValuesAndComparisonsFromExpression(expr, in_values, comparisons) || in_values.empty()) {
 		return false;
 	}
-	key_columns.Initialize(Allocator::DefaultAllocator(), {key_type}, in_values.size());
 	for (const auto &value : in_values) {
 		if (!ValueQualifies(value, comparisons)) {
 			continue;
@@ -1041,9 +1040,9 @@ static bool ExtractValuesFromExpression(const Expression &expr, const LogicalTyp
 		if (value.type() != key_type) {
 			return false;
 		}
-		key_columns.data[0].Append(value);
+		values.push_back(value);
 	}
-	return key_columns.size() > 0;
+	return !values.empty();
 }
 
 static unique_ptr<IndexScanState> TryInitializeIndexScan(const IndexReadHandle<ART> &art, const Expression &index_expr,
@@ -1053,31 +1052,96 @@ static unique_ptr<IndexScanState> TryInitializeIndexScan(const IndexReadHandle<A
 	ColumnBinding binding(TableIndex(0), storage_index);
 	BoundColumnRefExpression bound_ref(col.Name(), col.Type(), binding);
 
-	auto key_columns = make_uniq<DataChunk>();
-	if (!ExtractValuesFromExpression(*expr_filter.expr, col.Type(), *key_columns)) {
+	vector<Value> values;
+	if (!ExtractValuesFromExpression(*expr_filter.expr, col.Type(), values)) {
 		auto filter_expr = expr_filter.ToExpression(bound_ref);
 		return art->TryInitializeScan(index_expr, *filter_expr);
 	}
-	if (key_columns->size() == 1) {
-		auto filter_expr =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, bound_ref.Copy(),
-		                                      make_uniq<BoundConstantExpression>(key_columns->GetValue(0, 0)));
+	if (values.size() == 1) {
+		auto filter_expr = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, bound_ref.Copy(),
+		                                                     make_uniq<BoundConstantExpression>(values[0]));
 		return art->TryInitializeScan(index_expr, *filter_expr);
 	}
 
 	if (!bound_ref.Equals(index_expr)) {
 		return nullptr;
 	}
+	auto key_columns = make_uniq<DataChunk>();
+	key_columns->Initialize(Allocator::DefaultAllocator(), {col.Type()}, values.size());
+	for (auto &value : values) {
+		key_columns->data[0].Append(value);
+	}
 	return art->InitializeBatchScan(std::move(key_columns));
 }
 
-bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
-                  TableFilterSet &filter_set, RowIdVectorOutput &row_ids) {
-	row_ids.Reset();
-	// FIXME: No support for index scans on compound ARTs.
-	// See note above on multi-filter support.
+//! Returns the position of the column in the scan input, or an invalid index if the scan does not read it.
+static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, const ColumnDefinition &col) {
+	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
+		if (input.column_indexes[i].ToLogical() == col.Logical()) {
+			return ProjectionIndex(i);
+		}
+	}
+	return ProjectionIndex();
+}
+
+//! Initializes a batch scan of a compound ART if every ART column has an equality or IN filter.
+static unique_ptr<IndexScanState> TryInitializeCompoundIndexScan(const IndexReadHandle<ART> &art,
+                                                                 const ColumnList &column_list,
+                                                                 const TableFunctionInitInput &input,
+                                                                 TableFilterSet &filter_set, idx_t max_count) {
+	auto &indexed_columns = art->GetColumnIds();
+	auto &key_types = art->GetLogicalTypes();
+	vector<vector<Value>> column_values;
+	idx_t key_count = 1;
+	for (idx_t expr_idx = 0; expr_idx < art->UnboundExpressionCount(); expr_idx++) {
+		auto index_expr = art->CopyUnboundExpression(expr_idx);
+		if (index_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return nullptr;
+		}
+		// The binding is an ordinal into indexed_columns, not necessarily the order of the index expressions.
+		auto &colref = index_expr->Cast<BoundColumnRefExpression>();
+		auto &col = column_list.GetColumn(PhysicalIndex(indexed_columns[colref.Binding().column_index]));
+		auto storage_index = GetScanColumnIndex(input, col);
+		if (!storage_index.IsValid()) {
+			return nullptr;
+		}
+		auto filter = filter_set.TryGetFilterByColumnIndex(storage_index);
+		if (!filter) {
+			return nullptr;
+		}
+		auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "TryInitializeCompoundIndexScan");
+		vector<Value> values;
+		if (!ExtractValuesFromExpression(*expr_filter.expr, key_types[expr_idx], values)) {
+			return nullptr;
+		}
+		// Bound the number of keys by max_count before generating them.
+		if (values.size() > max_count / key_count) {
+			return nullptr;
+		}
+		key_count *= values.size();
+		column_values.push_back(std::move(values));
+	}
+
+	// Append the cartesian product of the column values.
+	auto key_columns = make_uniq<DataChunk>();
+	key_columns->Initialize(Allocator::DefaultAllocator(), key_types, key_count);
+	for (idx_t key_idx = 0; key_idx < key_count; key_idx++) {
+		idx_t remainder = key_idx;
+		for (idx_t col_idx = 0; col_idx < column_values.size(); col_idx++) {
+			auto &values = column_values[col_idx];
+			key_columns->data[col_idx].Append(values[remainder % values.size()]);
+			remainder /= values.size();
+		}
+	}
+	return art->InitializeBatchScan(std::move(key_columns));
+}
+
+//! Initializes a scan of the ART with the filters on its columns, or returns nullptr if they cannot use it.
+static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
+                                                       const TableFunctionInitInput &input, TableFilterSet &filter_set,
+                                                       idx_t max_count) {
 	if (art->UnboundExpressionCount() > 1) {
-		return false;
+		return TryInitializeCompoundIndexScan(art, column_list, input, filter_set, max_count);
 	}
 
 	auto index_expr = art->CopyUnboundExpression(0);
@@ -1085,25 +1149,16 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 
 	// NOTE: We do not push down multi-column filters, e.g., 42 = a + b.
 	if (indexed_columns.size() != 1) {
-		return false;
+		return nullptr;
 	}
 
 	// Get ART column. GetColumnIds returns physical column IDs, which skip generated columns.
 	auto &col = column_list.GetColumn(PhysicalIndex(indexed_columns[0]));
 
 	// The indexes of the filters match input.column_indexes, which are: i -> column_index.
-	// Try to find a filter on the ART column.
-	ProjectionIndex storage_index;
-	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
-		if (input.column_indexes[i].ToLogical() == col.Logical()) {
-			storage_index = ProjectionIndex(i);
-			break;
-		}
-	}
-
-	// No filter matches the ART column.
+	auto storage_index = GetScanColumnIndex(input, col);
 	if (!storage_index.IsValid()) {
-		return false;
+		return nullptr;
 	}
 
 	// A bound column reference in an unbound index expression is an ordinal into indexed_columns, which is not the
@@ -1116,10 +1171,15 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 	// Try to find a matching filter for the column.
 	auto filter = filter_set.TryGetFilterByColumnIndex(storage_index);
 	if (!filter) {
-		return false;
+		return nullptr;
 	}
+	return TryInitializeIndexScan(art, *index_expr, col, *filter, storage_index);
+}
 
-	auto scan_state = TryInitializeIndexScan(art, *index_expr, col, *filter, storage_index);
+static bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
+                         TableFilterSet &filter_set, idx_t max_count, RowIdVectorOutput &row_ids) {
+	row_ids.Reset();
+	auto scan_state = TryInitializeARTScan(art, column_list, input, filter_set, max_count);
 	if (!scan_state) {
 		return false;
 	}
@@ -1159,10 +1219,10 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 
 	auto &filter_set = *input.filters;
 
-	// Scan one ART with the filter on its column. The index scan applies all filters to the fetched rows.
+	// Scan one ART with the filters on its columns. The index scan applies all filters to the fetched rows.
 	// FIXME: For multiple filters, i.e., a = 11 AND b = 24, we could also
 	// 1. Scan the ARTs for a = 11 and b = 24, and intersect the row IDs.
-	// 2. (Reorder and) scan a single ART with a compound key of (a, b).
+	// 2. Scan a compound ART on (a, b, c) with filters on a prefix of its columns.
 	// FIXME: We use the first ART within the thresholds, not the most selective one. Each failed probe can scan up
 	// to max_count row IDs before falling back to a table scan.
 	if (!filter_set.HasFilters()) {
@@ -1209,7 +1269,7 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 		}
 		{
 			auto index = entry->GetReadHandle<ART>();
-			index_scan = TryScanIndex(index, column_list, input, filter_set, row_ids);
+			index_scan = TryScanIndex(index, column_list, input, filter_set, max_count, row_ids);
 		}
 		if (index_scan) {
 			// found an index - break

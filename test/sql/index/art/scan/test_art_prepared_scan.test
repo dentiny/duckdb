@@ -33,3 +33,24 @@ query I
 EXECUTE v1(2);
 ----
 2
+
+# A compound ART with an equality filter on every column.
+
+statement ok
+CREATE TABLE pairs(a INTEGER, b INTEGER, PRIMARY KEY (b, a));
+
+statement ok
+INSERT INTO pairs SELECT i // 10, i % 10 FROM range(1000) r(i);
+
+statement ok
+PREPARE v2 AS SELECT a, b FROM pairs WHERE a = $1 AND b = $2;
+
+query II
+EXPLAIN ANALYZE EXECUTE v2(5, 3);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+EXECUTE v2(5, 3);
+----
+5	3
