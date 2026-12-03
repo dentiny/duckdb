@@ -71,6 +71,7 @@ bool IteratorKey::GreaterThan(const ARTKey &key, const bool equal, const uint8_t
 	}
 
 	// Exact match (full key or compound prefix): <= includes matching keys (false), < stops on match (true).
+	D_ASSERT(this_len >= key.len);
 	return !equal;
 }
 
@@ -225,6 +226,7 @@ void Iterator::FindMinimum(NodePtr current_ptr) {
 }
 
 bool Iterator::LowerBound(NodePtr current_ptr, const ARTKey &key, const bool equal) {
+	D_ASSERT(!key.Empty());
 	idx_t depth = 0;
 
 	while (current_ptr.HasMetadata()) {

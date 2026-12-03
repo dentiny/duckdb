@@ -35,7 +35,7 @@ public:
 	}
 
 	template <class T>
-	static inline ARTKey CreateARTKey(ArenaAllocator &allocator, Value &value) {
+	static inline ARTKey CreateARTKey(ArenaAllocator &allocator, const Value &value) {
 		return CreateARTKey(allocator, value.GetValueUnsafe<T>());
 	}
 
@@ -57,7 +57,7 @@ public:
 		return ARTKey(new_data, len);
 	}
 
-	static ARTKey CreateKey(ArenaAllocator &allocator, Value &value, StorageVersion storage_version);
+	static ARTKey CreateKey(ArenaAllocator &allocator, const Value &value, StorageVersion storage_version);
 
 public:
 	data_t &operator[](idx_t i) {

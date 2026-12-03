@@ -245,7 +245,7 @@ SELECT count(*), sum(id) FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r
 ----
 6	1302
 
-# An ART on an expression does not use the compound scan.
+# Compound ARTs with single-column expressions use the index scan; multi-column expressions do not.
 
 statement ok
 CREATE TABLE e (a INTEGER, b INTEGER);
@@ -258,6 +258,22 @@ CREATE INDEX e_idx ON e ((a + 1), b);
 
 query II
 EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
+----
+5	3
+
+statement ok
+DROP INDEX e_idx;
+
+statement ok
+CREATE INDEX e_multi_idx ON e ((a + b), b);
+
+query II
+EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + b = 8 AND b = 3;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 

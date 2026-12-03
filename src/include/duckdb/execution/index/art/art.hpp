@@ -91,9 +91,6 @@ public:
 	StorageVersion storage_version;
 
 public:
-	//! Try to initialize a scan on the ART with the given expression and filter.
-	//! The scan can return a superset of the rows matching the filter.
-	unique_ptr<IndexScanState> TryInitializeScan(const Expression &expr, const Expression &filter_expr) const;
 	//! Initializes a scan for a prefix of equality/IN value sets and an optional trailing range predicate.
 	unique_ptr<IndexScanState> InitializeScan(vector<vector<Value>> prefix_values, ARTScanRange trailing_range) const;
 	//! Scans the ART and appends matching row IDs to the output collection.
@@ -212,13 +209,12 @@ private:
 
 	ARTSearchResult ScanInternal(IndexScanState &state, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult ScanPrefix(const ARTKey &prefix, const ARTKey &lower_key, const ARTKey &upper_key,
-	                           const ARTScanRange &range, bool is_full_key, unsafe_vector<data_t> &lower_buf,
+	                           const ARTScanRange &range, unsafe_vector<data_t> &lower_buf,
 	                           unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_keys, idx_t col_idx,
 	                                    const ARTKey &lower_key, const ARTKey &upper_key, const ARTScanRange &range,
-	                                    bool is_full_key, unsafe_vector<data_t> &prefix_buf,
-	                                    unsafe_vector<data_t> &lower_buf, unsafe_vector<data_t> &upper_buf,
-	                                    RowIdVectorOutput &row_ids) const;
+	                                    unsafe_vector<data_t> &prefix_buf, unsafe_vector<data_t> &lower_buf,
+	                                    unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult SearchEqual(const ARTKey &key, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult SearchGreater(const ARTKey &key, bool equal, RowIdVectorOutput &row_ids) const;
 	ARTSearchResult SearchLess(const ARTKey &upper_bound, bool equal, RowIdVectorOutput &row_ids) const;

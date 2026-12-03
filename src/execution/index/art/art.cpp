@@ -1,4 +1,5 @@
 #include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -18,12 +19,6 @@
 #include "duckdb/execution/index/art/node256_leaf.hpp"
 #include "duckdb/execution/index/art/node48.hpp"
 #include "duckdb/execution/index/art/prefix_handle.hpp"
-#include "duckdb/optimizer/matcher/expression_matcher.hpp"
-#include "duckdb/planner/expression/bound_between_expression.hpp"
-#include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/storage/index_storage_info.hpp"
 #include "duckdb/storage/metadata/metadata_reader.hpp"
@@ -174,126 +169,6 @@ uint8_t ART::GetAllocatorCount(const ARTSerializationFormat format) {
 //===--------------------------------------------------------------------===//
 // Initialize Scans
 //===--------------------------------------------------------------------===//
-
-//! Matches a comparison between the index expression and a non-NULL constant.
-static bool TryMatchComparison(const Expression &expr, const Expression &filter_expr, ExpressionType &comparison_type,
-                               Value &constant_value) {
-	ComparisonExpressionMatcher matcher;
-
-	// Match on a comparison type.
-	matcher.expr_type = make_uniq<ComparisonExpressionTypeMatcher>();
-
-	// Match on a constant comparison with the indexed expression.
-	matcher.matchers.push_back(make_uniq<ExpressionEqualityMatcher>(expr));
-	matcher.matchers.push_back(make_uniq<ConstantExpressionMatcher>());
-	matcher.policy = SetMatcher::Policy::UNORDERED;
-
-	vector<reference<Expression>> bindings;
-	if (!matcher.Match(const_cast<Expression &>(filter_expr), bindings)) { // NOLINT: Match does not alter the expr.
-		return false;
-	}
-	// 		bindings[0] = the expression
-	// 		bindings[1] = the index expression
-	// 		bindings[2] = the constant
-	auto &comparison = bindings[0].get().Cast<BoundFunctionExpression>();
-	constant_value = bindings[2].get().Cast<BoundConstantExpression>().GetValue();
-	comparison_type = comparison.GetExpressionType();
-
-	auto &left = BoundComparisonExpression::Left(comparison);
-	if (left.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-		// The expression is on the right side, we flip the comparison expression.
-		comparison_type = FlipComparisonExpression(comparison_type);
-	}
-	if (comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-		// Table filters discard NULL and false alike, so IS NOT DISTINCT FROM a
-		// non-NULL constant selects the same rows as equality.
-		comparison_type = ExpressionType::COMPARE_EQUAL;
-	}
-	// NULL is not indexed.
-	return !constant_value.IsNull();
-}
-
-static void CollectConjunctionChildren(const Expression &expr, vector<reference<const Expression>> &result) {
-	if (expr.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
-		result.push_back(expr);
-		return;
-	}
-	for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-		CollectConjunctionChildren(*child, result);
-	}
-}
-
-static bool IsLowerBound(const ExpressionType comparison_type) {
-	return comparison_type == ExpressionType::COMPARE_GREATERTHAN ||
-	       comparison_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
-}
-
-unique_ptr<IndexScanState> ART::TryInitializeScan(const Expression &expr, const Expression &filter_expr) const {
-	Value low_value, high_value;
-	ExpressionType low_comparison_type = ExpressionType::INVALID;
-	ExpressionType high_comparison_type = ExpressionType::INVALID;
-
-	// Keeps the first bound on each side.
-	auto add_bound = [&](const Value &value, const ExpressionType comparison_type) {
-		auto is_lower = IsLowerBound(comparison_type);
-		auto &bound_value = is_lower ? low_value : high_value;
-		if (bound_value.IsNull()) {
-			bound_value = value;
-			(is_lower ? low_comparison_type : high_comparison_type) = comparison_type;
-		}
-	};
-
-	// Use the conjuncts that form a key range, the caller applies the remaining ones to the fetched rows.
-	vector<reference<const Expression>> comparisons;
-	CollectConjunctionChildren(filter_expr, comparisons);
-	for (auto &comparison_ref : comparisons) {
-		auto &comparison = comparison_ref.get();
-		if (comparison.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
-			auto &between = comparison.Cast<BoundFunctionExpression>();
-			auto &lower_bound = BoundBetweenExpression::LowerBound(between);
-			auto &upper_bound = BoundBetweenExpression::UpperBound(between);
-			if (!BoundBetweenExpression::Input(between).Equals(expr) ||
-			    lower_bound.GetExpressionType() != ExpressionType::VALUE_CONSTANT ||
-			    upper_bound.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-				continue;
-			}
-			auto &lower_value = lower_bound.Cast<BoundConstantExpression>().GetValue();
-			auto &upper_value = upper_bound.Cast<BoundConstantExpression>().GetValue();
-			// A NULL bound matches no rows.
-			if (lower_value.IsNull() || upper_value.IsNull()) {
-				return nullptr;
-			}
-			add_bound(lower_value, BoundBetweenExpression::LowerComparisonType(between));
-			add_bound(upper_value, BoundBetweenExpression::UpperComparisonType(between));
-			continue;
-		}
-		ExpressionType comparison_type;
-		Value constant_value;
-		if (!TryMatchComparison(expr, comparison, comparison_type, constant_value)) {
-			continue;
-		}
-		if (comparison_type == ExpressionType::COMPARE_EQUAL) {
-			return make_uniq<ARTIndexScanState>(vector<vector<Value>> {{std::move(constant_value)}}, ARTScanRange());
-		}
-		add_bound(constant_value, comparison_type);
-	}
-
-	// We cannot use an index scan.
-	if (low_value.IsNull() && high_value.IsNull()) {
-		return nullptr;
-	}
-
-	ARTScanRange range;
-	if (!low_value.IsNull()) {
-		range.lower = std::move(low_value);
-		range.lower_inclusive = low_comparison_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
-	}
-	if (!high_value.IsNull()) {
-		range.upper = std::move(high_value);
-		range.upper_inclusive = high_comparison_type == ExpressionType::COMPARE_LESSTHANOREQUALTO;
-	}
-	return make_uniq<ARTIndexScanState>(vector<vector<Value>>(), std::move(range));
-}
 
 unique_ptr<IndexScanState> ART::InitializeScan(vector<vector<Value>> prefix_values, ARTScanRange trailing_range) const {
 	const auto matched_cols = prefix_values.size() + (trailing_range.HasBounds() ? 1 : 0);
@@ -842,10 +717,10 @@ ARTSearchResult ART::SearchCloseRange(const ARTKey &lower_bound, const ARTKey &u
 }
 
 ARTSearchResult ART::ScanPrefix(const ARTKey &prefix, const ARTKey &lower_key, const ARTKey &upper_key,
-                                const ARTScanRange &range, const bool is_full_key, unsafe_vector<data_t> &lower_buf,
+                                const ARTScanRange &range, unsafe_vector<data_t> &lower_buf,
                                 unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const {
 	if (!range.HasBounds()) {
-		return is_full_key ? SearchEqual(prefix, row_ids) : SearchCloseRange(prefix, prefix, true, true, row_ids);
+		return SearchEqual(prefix, row_ids);
 	}
 	auto concat = [](const ARTKey &pfx, const ARTKey &bound, unsafe_vector<data_t> &buf) {
 		if (pfx.Empty()) {
@@ -873,9 +748,8 @@ ARTSearchResult ART::ScanPrefix(const ARTKey &prefix, const ARTKey &lower_key, c
 
 ARTSearchResult ART::ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_keys, const idx_t col_idx,
                                          const ARTKey &lower_key, const ARTKey &upper_key, const ARTScanRange &range,
-                                         const bool is_full_key, unsafe_vector<data_t> &prefix_buf,
-                                         unsafe_vector<data_t> &lower_buf, unsafe_vector<data_t> &upper_buf,
-                                         RowIdVectorOutput &row_ids) const {
+                                         unsafe_vector<data_t> &prefix_buf, unsafe_vector<data_t> &lower_buf,
+                                         unsafe_vector<data_t> &upper_buf, RowIdVectorOutput &row_ids) const {
 	const auto base_len = prefix_buf.size();
 	for (const auto &col_key : prefix_keys[col_idx]) {
 		prefix_buf.resize(base_len + col_key.len);
@@ -883,10 +757,10 @@ ARTSearchResult ART::ScanPrefixRecursive(const vector<vector<ARTKey>> &prefix_ke
 		ARTSearchResult res;
 		if (col_idx + 1 == prefix_keys.size()) {
 			ARTKey prefix(prefix_buf.data(), prefix_buf.size());
-			res = ScanPrefix(prefix, lower_key, upper_key, range, is_full_key, lower_buf, upper_buf, row_ids);
+			res = ScanPrefix(prefix, lower_key, upper_key, range, lower_buf, upper_buf, row_ids);
 		} else {
-			res = ScanPrefixRecursive(prefix_keys, col_idx + 1, lower_key, upper_key, range, is_full_key, prefix_buf,
-			                          lower_buf, upper_buf, row_ids);
+			res = ScanPrefixRecursive(prefix_keys, col_idx + 1, lower_key, upper_key, range, prefix_buf, lower_buf,
+			                          upper_buf, row_ids);
 		}
 		if (res == ARTSearchResult::CAPACITY_EXCEEDED) {
 			return ARTSearchResult::CAPACITY_EXCEEDED;
@@ -905,7 +779,7 @@ bool ART::Scan(IndexScanState &state, RowIdVectorOutput &row_ids) const {
 }
 
 ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_ids) const {
-	auto &scan_state = state.Cast<ARTIndexScanState>();
+	const auto &scan_state = state.Cast<ARTIndexScanState>();
 	for (const auto &values : scan_state.prefix_values) {
 		if (values.empty()) {
 			return ARTSearchResult::COMPLETED;
@@ -913,49 +787,52 @@ ARTSearchResult ART::ScanInternal(IndexScanState &state, RowIdVectorOutput &row_
 	}
 	const auto &range = scan_state.trailing_range;
 	ArenaAllocator arena(Allocator::Get(db));
-	ARTKey lower_key =
-	    range.lower.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, scan_state.trailing_range.lower, storage_version);
-	ARTKey upper_key =
-	    range.upper.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, scan_state.trailing_range.upper, storage_version);
+	const ARTKey lower_key = range.lower.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, range.lower, storage_version);
+	const ARTKey upper_key = range.upper.IsNull() ? ARTKey() : ARTKey::CreateKey(arena, range.upper, storage_version);
 
 	unsafe_vector<data_t> lower_buf;
 	unsafe_vector<data_t> upper_buf;
-	if (scan_state.prefix_values.empty()) {
-		D_ASSERT(range.HasBounds());
+	if (scan_state.prefix_values.empty() ||
+	    (scan_state.prefix_values.size() == 1 && scan_state.prefix_values[0].size() == 1)) {
+		const ARTKey prefix = scan_state.prefix_values.empty()
+		                          ? ARTKey()
+		                          : ARTKey::CreateKey(arena, scan_state.prefix_values[0][0], storage_version);
 		IndexLock guard(*this);
-		return ScanPrefix(ARTKey(), lower_key, upper_key, range, false, lower_buf, upper_buf, row_ids);
-	}
-	const bool is_full_key = scan_state.prefix_values.size() == logical_types.size();
-	if (scan_state.prefix_values.size() == 1) {
-		IndexLock guard(*this);
-		for (auto &value : scan_state.prefix_values[0]) {
-			auto key = ARTKey::CreateKey(arena, value, storage_version);
-			if (ScanPrefix(key, lower_key, upper_key, range, is_full_key, lower_buf, upper_buf, row_ids) ==
-			    ARTSearchResult::CAPACITY_EXCEEDED) {
-				return ARTSearchResult::CAPACITY_EXCEEDED;
-			}
+		if (!root_ptr.HasMetadata()) {
+			return ARTSearchResult::COMPLETED;
 		}
-		return ARTSearchResult::COMPLETED;
+		return ScanPrefix(prefix, lower_key, upper_key, range, lower_buf, upper_buf, row_ids);
 	}
 	vector<vector<ARTKey>> prefix_keys;
 	prefix_keys.reserve(scan_state.prefix_values.size());
 	idx_t max_prefix_len = 0;
-	for (auto &values : scan_state.prefix_values) {
+	for (const auto &values : scan_state.prefix_values) {
 		vector<ARTKey> keys;
 		keys.reserve(values.size());
 		idx_t max_col_len = 0;
-		for (auto &value : values) {
+		for (const auto &value : values) {
 			keys.push_back(ARTKey::CreateKey(arena, value, storage_version));
 			max_col_len = MaxValue(max_col_len, keys.back().len);
+		}
+		if (keys.size() > 1) {
+			std::sort(keys.begin(), keys.end(), [](const ARTKey &a, const ARTKey &b) { return b > a; });
 		}
 		max_prefix_len += max_col_len;
 		prefix_keys.push_back(std::move(keys));
 	}
 	unsafe_vector<data_t> prefix_buf;
 	prefix_buf.reserve(max_prefix_len);
+	if (!lower_key.Empty()) {
+		lower_buf.reserve(max_prefix_len + lower_key.len);
+	}
+	if (!upper_key.Empty()) {
+		upper_buf.reserve(max_prefix_len + upper_key.len);
+	}
 	IndexLock guard(*this);
-	return ScanPrefixRecursive(prefix_keys, 0, lower_key, upper_key, range, is_full_key, prefix_buf, lower_buf,
-	                           upper_buf, row_ids);
+	if (!root_ptr.HasMetadata()) {
+		return ARTSearchResult::COMPLETED;
+	}
+	return ScanPrefixRecursive(prefix_keys, 0, lower_key, upper_key, range, prefix_buf, lower_buf, upper_buf, row_ids);
 }
 
 //===--------------------------------------------------------------------===//
