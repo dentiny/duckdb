@@ -139,6 +139,88 @@ EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 
+# IN combined with trailing ranges, point ranges, and contradictory predicates.
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b IN (1, 3) AND a BETWEEN 5 AND 6;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b IN (1, 3) AND a BETWEEN 5 AND 6 ORDER BY b, a;
+----
+v51
+v61
+v53
+v63
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b IN (1, 3) AND a > 998;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b IN (1, 3) AND a > 998 ORDER BY b, a;
+----
+v9991
+v9993
+
+query I
+SELECT s FROM t WHERE b IN (1, 3) AND a < 2 ORDER BY b, a;
+----
+v1
+v11
+v3
+v13
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b BETWEEN 3 AND 3 AND a = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b BETWEEN 3 AND 3 AND a = 5;
+----
+v53
+
+query I
+SELECT s FROM t WHERE b = 3 AND a > 10 AND a < 5;
+----
+
+query I
+SELECT s FROM t WHERE b = 3 AND a > 5 AND a <= 5;
+----
+
+query I
+SELECT s FROM t WHERE b = 3 AND a IN (NULL);
+----
+
+# Transaction-local inserts and deletes with compound prefix and trailing range scans.
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t (a, b) VALUES (1000, 3), (1001, 3);
+
+statement ok
+DELETE FROM t WHERE b = 3 AND a = 999;
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b = 3 AND a >= 998;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b = 3 AND a >= 998 ORDER BY a;
+----
+v9983
+v10003
+v10013
+
+statement ok
+ROLLBACK;
+
 # A non-unique ART whose columns are in a different order than the table columns.
 
 statement ok
@@ -167,6 +249,41 @@ analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98';
+----
+28
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM u WHERE y = 5;
+----
+1428
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5 AND x > 'k98';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM u WHERE y = 5 AND x > 'k98';
+----
+14
+
+query I
+SELECT count(*) FROM u WHERE y = 5 AND x <= 'k1';
+----
+28
+
+query I
+SELECT count(*) FROM u WHERE y = 5 AND x < 'k1';
+----
+14
+
+query I
+SELECT count(*) FROM u WHERE y = 5 AND x BETWEEN 'k0' AND 'k1';
 ----
 28
 
@@ -266,6 +383,17 @@ SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
 ----
 5	3
 
+query II
+EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + 1 IN (6, 8) AND b > 8;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT a, b FROM e WHERE a + 1 IN (6, 8) AND b > 8 ORDER BY a, b;
+----
+5	9
+7	9
+
 statement ok
 DROP INDEX e_idx;
 
@@ -276,6 +404,120 @@ query II
 EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + b = 8 AND b = 3;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+# Variable-length VARCHAR compound keys: empty strings, prefix-related strings, and long multi-prefix chains.
+
+statement ok
+CREATE TABLE v (a VARCHAR, b VARCHAR, id INTEGER);
+
+statement ok
+INSERT INTO v VALUES
+	('', 'x', 1),
+	('', 'y', 2),
+	('a', 'x', 3),
+	('a', 'y', 4),
+	('ab', 'x', 5),
+	(repeat('p', 30) || 'a', '1', 6),
+	(repeat('p', 30) || 'a', '2', 7),
+	(repeat('p', 30) || 'b', '1', 8),
+	(repeat('p', 30) || 'a', '2', 9);
+
+statement ok
+CREATE INDEX v_idx ON v (a, b);
+
+query II
+EXPLAIN ANALYZE SELECT id FROM v WHERE a = '';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT id FROM v WHERE a = '' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM v WHERE a = 'a' ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM v WHERE a > 'a' AND a < 'b';
+----
+5
+
+query I
+SELECT id FROM v WHERE a = repeat('p', 30) || 'a' ORDER BY id;
+----
+6
+7
+9
+
+query II
+EXPLAIN ANALYZE SELECT id FROM v WHERE a = repeat('p', 30) || 'a' AND b > '1';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT id FROM v WHERE a = repeat('p', 30) || 'a' AND b > '1' ORDER BY id;
+----
+7
+9
+
+query I
+SELECT id FROM v WHERE a > repeat('p', 30) || 'a';
+----
+8
+
+query I
+SELECT id FROM v WHERE a = 'missing';
+----
+
+# Falling back to an already-matched prefix when a later column's IN list exceeds index_scan_max_count,
+# and respecting index_scan_max_count = 0 on both compound and single-column ARTs.
+
+statement ok
+CREATE TABLE sc (k INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO sc SELECT i FROM range(100) r(i);
+
+statement ok
+SET index_scan_percentage = 0;
+
+statement ok
+SET index_scan_max_count = 2;
+
+query II
+EXPLAIN ANALYZE SELECT id FROM v WHERE a = '' AND b IN ('x', 'y', 'z');
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT id FROM v WHERE a = '' AND b IN ('x', 'y', 'z') ORDER BY id;
+----
+1
+2
+
+statement ok
+SET index_scan_max_count = 0;
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query II
+EXPLAIN ANALYZE SELECT k FROM sc WHERE k = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+statement ok
+RESET index_scan_percentage;
+
+statement ok
+RESET index_scan_max_count;
 
 # An ART loaded from disk.
 
