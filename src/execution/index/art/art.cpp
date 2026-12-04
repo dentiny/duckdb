@@ -185,27 +185,19 @@ uint8_t ART::GetAllocatorCount(const ARTSerializationFormat format) {
 //===--------------------------------------------------------------------===//
 
 unique_ptr<IndexScanState> ART::InitializeScan(vector<vector<Value>> prefix_values, ARTScanRange trailing_range) const {
+#ifdef DEBUG
 	const auto matched_cols = prefix_values.size() + (trailing_range.HasBounds() ? 1 : 0);
-	if (matched_cols == 0 || matched_cols > logical_types.size()) {
-		throw InternalException("ART scan predicates must match at least one and at most all index columns");
-	}
+	D_ASSERT(matched_cols > 0 && matched_cols <= logical_types.size());
 	for (idx_t col_idx = 0; col_idx < prefix_values.size(); col_idx++) {
-		if (prefix_values[col_idx].empty()) {
-			throw InternalException("ART scan value lists must not be empty");
-		}
+		D_ASSERT(!prefix_values[col_idx].empty());
 		for (const auto &value : prefix_values[col_idx]) {
-			if (value.IsNull() || value.type() != logical_types[col_idx]) {
-				throw InternalException("ART scan keys must be non-NULL and have the index's logical types");
-			}
+			D_ASSERT(!value.IsNull() && value.type() == logical_types[col_idx]);
 		}
 	}
-	if (trailing_range.HasBounds()) {
-		const auto &range_type = logical_types[prefix_values.size()];
-		if ((!trailing_range.lower.IsNull() && trailing_range.lower.type() != range_type) ||
-		    (!trailing_range.upper.IsNull() && trailing_range.upper.type() != range_type)) {
-			throw InternalException("ART range bounds must have the index's logical type");
-		}
+	for (const auto &bound : {trailing_range.lower, trailing_range.upper}) {
+		D_ASSERT(bound.IsNull() || bound.type() == logical_types[prefix_values.size()]);
 	}
+#endif
 	return make_uniq<ARTIndexScanState>(std::move(prefix_values), std::move(trailing_range));
 }
 

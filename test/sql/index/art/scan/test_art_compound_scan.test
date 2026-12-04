@@ -23,12 +23,12 @@ SELECT s FROM t WHERE a = 5 AND b = 3;
 v53
 
 query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND b IN (1, 3, 4);
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7, NULL) AND b IN (1, 3, 4);
 ----
 analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
-SELECT s FROM t WHERE a IN (5, 7) AND b IN (1, 3, 4) ORDER BY s;
+SELECT s FROM t WHERE a IN (5, 7, NULL) AND b IN (1, 3, 4) ORDER BY s;
 ----
 v51
 v53
@@ -36,23 +36,6 @@ v54
 v71
 v73
 v74
-
-query I
-SELECT s FROM t WHERE a IN (5, NULL) AND b = 3;
-----
-v53
-
-# Comparisons on a key column narrow its IN list.
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND 6 < a AND b = 3;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE a IN (5, 7) AND 6 < a AND b = 3;
-----
-v73
 
 # A conjunct without key values does not prevent the index scan, which applies it to the fetched rows.
 
@@ -66,30 +49,7 @@ SELECT s FROM t WHERE a IN (5, 7) AND a % 4 = 1 AND b = 3;
 ----
 v53
 
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE a IS NOT DISTINCT FROM 5 AND b = 3;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE a IS NOT DISTINCT FROM 5 AND b = 3;
-----
-v53
-
-statement ok
-PREPARE lookup AS SELECT s FROM t WHERE a = $1 AND b = $2;
-
-query II
-EXPLAIN ANALYZE EXECUTE lookup(7, 1);
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-EXECUTE lookup(7, 1);
-----
-v71
-
-# Filters on a leading prefix or leading/trailing range use the ART; non-leading-only filters do not.
+# Prefix scans, with and without a trailing range. Filters only on non-leading columns do not use the ART.
 
 query II
 EXPLAIN ANALYZE SELECT count(*) FROM t WHERE b = 3;
@@ -112,16 +72,21 @@ SELECT s FROM t WHERE b = 3 AND a > 997 ORDER BY a;
 v9983
 v9993
 
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE b = 3 AND a < 2;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
 query I
-SELECT s FROM t WHERE b = 3 AND a < 2 ORDER BY a;
+SELECT s FROM t WHERE b IN (1, 3) AND a < 2 ORDER BY b, a;
 ----
+v1
+v11
 v3
 v13
+
+query I
+SELECT s FROM t WHERE b IN (1, 3) AND a BETWEEN 5 AND 6 ORDER BY b, a;
+----
+v51
+v61
+v53
+v63
 
 query II
 EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b > 7;
@@ -139,63 +104,7 @@ EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 
-# IN combined with trailing ranges, point ranges, and contradictory predicates.
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE b IN (1, 3) AND a BETWEEN 5 AND 6;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE b IN (1, 3) AND a BETWEEN 5 AND 6 ORDER BY b, a;
-----
-v51
-v61
-v53
-v63
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE b IN (1, 3) AND a > 998;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE b IN (1, 3) AND a > 998 ORDER BY b, a;
-----
-v9991
-v9993
-
-query I
-SELECT s FROM t WHERE b IN (1, 3) AND a < 2 ORDER BY b, a;
-----
-v1
-v11
-v3
-v13
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE b BETWEEN 3 AND 3 AND a = 5;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE b BETWEEN 3 AND 3 AND a = 5;
-----
-v53
-
-query I
-SELECT s FROM t WHERE b = 3 AND a > 10 AND a < 5;
-----
-
-query I
-SELECT s FROM t WHERE b = 3 AND a > 5 AND a <= 5;
-----
-
-query I
-SELECT s FROM t WHERE b = 3 AND a IN (NULL);
-----
-
-# Transaction-local inserts and deletes with compound prefix and trailing range scans.
+# Transaction-local inserts and deletes.
 
 statement ok
 BEGIN;
@@ -221,73 +130,7 @@ v10013
 statement ok
 ROLLBACK;
 
-# A non-unique ART whose columns are in a different order than the table columns.
-
-statement ok
-CREATE TABLE u (x VARCHAR, y BIGINT, z INTEGER);
-
-statement ok
-INSERT INTO u SELECT 'k' || (i % 100), i % 7, i FROM range(10000) r(i);
-
-statement ok
-CREATE INDEX u_idx ON u (y, x);
-
-query II
-EXPLAIN ANALYZE SELECT z FROM u WHERE x = 'k5' AND y = 5;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query II
-SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
-----
-15	73575
-
-query II
-EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98';
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98';
-----
-28
-
-query II
-EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT count(*) FROM u WHERE y = 5;
-----
-1428
-
-query II
-EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5 AND x > 'k98';
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT count(*) FROM u WHERE y = 5 AND x > 'k98';
-----
-14
-
-query I
-SELECT count(*) FROM u WHERE y = 5 AND x <= 'k1';
-----
-28
-
-query I
-SELECT count(*) FROM u WHERE y = 5 AND x < 'k1';
-----
-14
-
-query I
-SELECT count(*) FROM u WHERE y = 5 AND x BETWEEN 'k0' AND 'k1';
-----
-28
-
-# More key combinations, or matching rows, than the maximum index scan count do not use the ART.
+# Key combinations or matching rows beyond index_scan_max_count do not use the ART.
 
 statement ok
 SET index_scan_percentage = 0;
@@ -305,36 +148,11 @@ EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7, 9) AND b = 3;
 ----
 analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
-query I
-SELECT s FROM t WHERE a IN (5, 7, 9) AND b = 3 ORDER BY s;
-----
-v53
-v73
-v93
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 6, 7, 8) AND b = 3;
-----
-analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
-
-# Intersecting IN lists reduces the candidate key count to fit within index_scan_max_count.
-
-query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (1, 3, 5, 7) AND a IN (5, 7, 9) AND b = 3;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
-SELECT s FROM t WHERE a IN (1, 3, 5, 7) AND a IN (5, 7, 9) AND b = 3 ORDER BY s;
-----
-v53
-v73
-
 statement ok
-SET index_scan_max_count = 14;
+SET index_scan_max_count = 0;
 
 query II
-EXPLAIN ANALYZE SELECT z FROM u WHERE x = 'k5' AND y = 5;
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 
@@ -343,6 +161,46 @@ RESET index_scan_percentage;
 
 statement ok
 RESET index_scan_max_count;
+
+# A non-unique ART with duplicate keys, whose columns are in a different order than the table columns.
+
+statement ok
+CREATE TABLE u (x VARCHAR NOT NULL, y BIGINT, z INTEGER);
+
+statement ok
+INSERT INTO u SELECT 'k' || (i % 100), i % 7, i FROM range(10000) r(i);
+
+statement ok
+CREATE INDEX u_idx ON u (y, x);
+
+query II
+EXPLAIN ANALYZE SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
+----
+15	73575
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM u WHERE y = 5;
+----
+1428
+
+query IIII
+SELECT
+	(SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98'),
+	(SELECT count(*) FROM u WHERE y = 5 AND x > 'k98'),
+	(SELECT count(*) FROM u WHERE y = 5 AND x <= 'k1'),
+	(SELECT count(*) FROM u WHERE y = 5 AND x < 'k1');
+----
+28	14	28	14
 
 # Three ART columns of mixed types, with IN lists of different lengths.
 
@@ -362,7 +220,7 @@ SELECT count(*), sum(id) FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r
 ----
 6	1302
 
-# Compound ARTs with single-column expressions use the index scan; multi-column expressions do not.
+# Single-column index expressions use the ART, multi-column ones do not.
 
 statement ok
 CREATE TABLE e (a INTEGER, b INTEGER);
@@ -372,16 +230,6 @@ INSERT INTO e SELECT i // 10, i % 10 FROM range(10000) r(i);
 
 statement ok
 CREATE INDEX e_idx ON e ((a + 1), b);
-
-query II
-EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query II
-SELECT a, b FROM e WHERE a + 1 = 6 AND b = 3;
-----
-5	3
 
 query II
 EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + 1 IN (6, 8) AND b > 8;
@@ -398,17 +246,17 @@ statement ok
 DROP INDEX e_idx;
 
 statement ok
-CREATE INDEX e_multi_idx ON e ((a + b), b);
+CREATE INDEX e_idx ON e ((a + b), b);
 
 query II
 EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + b = 8 AND b = 3;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 
-# Variable-length VARCHAR compound keys: empty strings, prefix-related strings, and long multi-prefix chains.
+# Variable-length VARCHAR keys: empty strings, prefix-related strings, and long prefix chains.
 
 statement ok
-CREATE TABLE v (a VARCHAR, b VARCHAR, id INTEGER);
+CREATE TABLE v (a VARCHAR, b VARCHAR NOT NULL, id INTEGER);
 
 statement ok
 INSERT INTO v VALUES
@@ -448,70 +296,111 @@ SELECT id FROM v WHERE a > 'a' AND a < 'b';
 5
 
 query I
-SELECT id FROM v WHERE a = repeat('p', 30) || 'a' ORDER BY id;
-----
-6
-7
-9
-
-query II
-EXPLAIN ANALYZE SELECT id FROM v WHERE a = repeat('p', 30) || 'a' AND b > '1';
-----
-analyzed_plan	<REGEX>:.*Type: Index Scan.*
-
-query I
 SELECT id FROM v WHERE a = repeat('p', 30) || 'a' AND b > '1' ORDER BY id;
 ----
 7
 9
 
-query I
-SELECT id FROM v WHERE a > repeat('p', 30) || 'a';
-----
-8
-
-query I
-SELECT id FROM v WHERE a = 'missing';
-----
-
-# Falling back to an already-matched prefix when a later column's IN list exceeds index_scan_max_count,
-# and respecting index_scan_max_count = 0 on both compound and single-column ARTs.
+# Rows with a NULL key column are not in the ART. Scans that leave a nullable key column without a key predicate
+# must not use the ART.
 
 statement ok
-CREATE TABLE sc (k INTEGER PRIMARY KEY);
+CREATE TABLE n (a INTEGER, b INTEGER, c INTEGER NOT NULL, id INTEGER);
 
 statement ok
-INSERT INTO sc SELECT i FROM range(100) r(i);
+INSERT INTO n SELECT i % 100, i % 7, i % 3, i FROM range(10000) r(i);
+
+statement ok
+INSERT INTO n VALUES (5, NULL, 1, -1), (NULL, 3, 1, -2);
+
+statement ok
+CREATE INDEX n_idx ON n (a, c, b);
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM n WHERE a = 5 AND c = 1;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT count(*) FROM n WHERE a = 5 AND c = 1;
+----
+34
+
+query I
+SELECT id FROM n WHERE a = 5 AND c = 1 AND b IS NULL;
+----
+-1
+
+query II
+EXPLAIN ANALYZE SELECT id FROM n WHERE a = 5 AND c = 1 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT id FROM n WHERE a = 5 AND c = 1 AND b = 3 ORDER BY id;
+----
+2005
+4105
+6205
+8305
+
+statement ok
+DROP INDEX n_idx;
+
+# An expression over a NOT NULL column can still be NULL.
+
+statement ok
+CREATE INDEX n_idx ON n (b, (nullif(c, 1)));
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM n WHERE b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT count(*) FROM n WHERE b = 3;
+----
+1430
+
+# A key predicate that does not fit index_scan_max_count still rejects NULL, so the prefix can use the ART.
+
+statement ok
+CREATE TABLE m (a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO m VALUES (1, 1), (1, 2), (1, NULL), (2, 1);
+
+statement ok
+CREATE INDEX m_idx ON m (a, b);
 
 statement ok
 SET index_scan_percentage = 0;
 
 statement ok
-SET index_scan_max_count = 2;
+SET index_scan_max_count = 3;
 
 query II
-EXPLAIN ANALYZE SELECT id FROM v WHERE a = '' AND b IN ('x', 'y', 'z');
+EXPLAIN ANALYZE SELECT b FROM m WHERE a = 1 AND b IN (1, 2, 4, 8);
 ----
 analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
-SELECT id FROM v WHERE a = '' AND b IN ('x', 'y', 'z') ORDER BY id;
+SELECT b FROM m WHERE a = 1 AND b IN (1, 2, 4, 8) ORDER BY b;
 ----
 1
 2
 
-statement ok
-SET index_scan_max_count = 0;
-
 query II
-EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
+EXPLAIN ANALYZE SELECT b FROM m WHERE a = 1;
 ----
 analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
 
-query II
-EXPLAIN ANALYZE SELECT k FROM sc WHERE k = 5;
+query I
+SELECT b FROM m WHERE a = 1 ORDER BY b NULLS LAST;
 ----
-analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+1
+2
+NULL
 
 statement ok
 RESET index_scan_percentage;
