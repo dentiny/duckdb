@@ -1,0 +1,426 @@
+# name: test/sql/index/art/scan/test_art_compound_scan.test
+# description: Index scans on compound ARTs with equality, IN, prefix, and trailing range filters.
+# group: [scan]
+
+load __TEST_DIR__/test_art_compound_scan.db
+
+# The generated column shifts the logical indexes of the ART columns away from their physical indexes.
+
+statement ok
+CREATE TABLE t (s VARCHAR AS ('v' || (a * 10 + b)), a INTEGER, b INTEGER, PRIMARY KEY (b, a));
+
+statement ok
+INSERT INTO t (a, b) SELECT i // 10, i % 10 FROM range(10000) r(i);
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+v53
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7, NULL) AND b IN (1, 3, 4);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7, NULL) AND b IN (1, 3, 4) ORDER BY s;
+----
+v51
+v53
+v54
+v71
+v73
+v74
+
+# A conjunct without key values does not prevent the index scan, which applies it to the fetched rows.
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND a % 4 = 1 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a IN (5, 7) AND a % 4 = 1 AND b = 3;
+----
+v53
+
+# Prefix scans, with and without a trailing range. Filters only on non-leading columns do not use the ART.
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM t WHERE b = 3;
+----
+1000
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b = 3 AND a > 997;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b = 3 AND a > 997 ORDER BY a;
+----
+v9983
+v9993
+
+query I
+SELECT s FROM t WHERE b IN (1, 3) AND a < 2 ORDER BY b, a;
+----
+v1
+v11
+v3
+v13
+
+query I
+SELECT s FROM t WHERE b IN (1, 3) AND a BETWEEN 5 AND 6 ORDER BY b, a;
+----
+v51
+v61
+v53
+v63
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b > 7;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a = 5 AND b > 7 ORDER BY b;
+----
+v58
+v59
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+# Transaction-local inserts and deletes.
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t (a, b) VALUES (1000, 3), (1001, 3);
+
+statement ok
+DELETE FROM t WHERE b = 3 AND a = 999;
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE b = 3 AND a >= 998;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE b = 3 AND a >= 998 ORDER BY a;
+----
+v9983
+v10003
+v10013
+
+statement ok
+ROLLBACK;
+
+# Key combinations or matching rows beyond index_scan_max_count do not use the ART.
+
+statement ok
+SET index_scan_percentage = 0;
+
+statement ok
+SET index_scan_max_count = 3;
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7) AND b IN (1, 3);
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a IN (5, 7, 9) AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+statement ok
+SET index_scan_max_count = 0;
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+statement ok
+RESET index_scan_percentage;
+
+statement ok
+RESET index_scan_max_count;
+
+# A non-unique ART with duplicate keys, whose columns are in a different order than the table columns.
+
+statement ok
+CREATE TABLE u (x VARCHAR NOT NULL, y BIGINT, z INTEGER);
+
+statement ok
+INSERT INTO u SELECT 'k' || (i % 100), i % 7, i FROM range(10000) r(i);
+
+statement ok
+CREATE INDEX u_idx ON u (y, x);
+
+query II
+EXPLAIN ANALYZE SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(z) FROM u WHERE x = 'k5' AND y = 5;
+----
+15	73575
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM u WHERE y = 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT count(*) FROM u WHERE y = 5;
+----
+1428
+
+query IIII
+SELECT
+	(SELECT count(*) FROM u WHERE y = 5 AND x >= 'k98'),
+	(SELECT count(*) FROM u WHERE y = 5 AND x > 'k98'),
+	(SELECT count(*) FROM u WHERE y = 5 AND x <= 'k1'),
+	(SELECT count(*) FROM u WHERE y = 5 AND x < 'k1');
+----
+28	14	28	14
+
+# Three ART columns of mixed types, with IN lists of different lengths.
+
+statement ok
+CREATE TABLE w (id BIGINT, p VARCHAR, q INTEGER, r INTEGER, PRIMARY KEY (r, p, q));
+
+statement ok
+INSERT INTO w SELECT i, 'p' || (i % 3), (i // 3) % 10, i // 30 FROM range(3000) r(i);
+
+query II
+EXPLAIN ANALYZE SELECT id FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r = 7;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(id) FROM w WHERE p IN ('p0', 'p2') AND q IN (1, 2, 3) AND r = 7;
+----
+6	1302
+
+# Single-column index expressions use the ART, multi-column ones do not.
+
+statement ok
+CREATE TABLE e (a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO e SELECT i // 10, i % 10 FROM range(10000) r(i);
+
+statement ok
+CREATE INDEX e_idx ON e ((a + 1), b);
+
+query II
+EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + 1 IN (6, 8) AND b > 8;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT a, b FROM e WHERE a + 1 IN (6, 8) AND b > 8 ORDER BY a, b;
+----
+5	9
+7	9
+
+statement ok
+DROP INDEX e_idx;
+
+statement ok
+CREATE INDEX e_idx ON e ((a + b), b);
+
+query II
+EXPLAIN ANALYZE SELECT a, b FROM e WHERE a + b = 8 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+# Variable-length VARCHAR keys: empty strings, prefix-related strings, and long prefix chains.
+
+statement ok
+CREATE TABLE v (a VARCHAR, b VARCHAR NOT NULL, id INTEGER);
+
+statement ok
+INSERT INTO v VALUES
+	('', 'x', 1),
+	('', 'y', 2),
+	('a', 'x', 3),
+	('a', 'y', 4),
+	('ab', 'x', 5),
+	(repeat('p', 30) || 'a', '1', 6),
+	(repeat('p', 30) || 'a', '2', 7),
+	(repeat('p', 30) || 'b', '1', 8),
+	(repeat('p', 30) || 'a', '2', 9);
+
+statement ok
+CREATE INDEX v_idx ON v (a, b);
+
+query II
+EXPLAIN ANALYZE SELECT id FROM v WHERE a = '';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT id FROM v WHERE a = '' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM v WHERE a = 'a' ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM v WHERE a > 'a' AND a < 'b';
+----
+5
+
+query I
+SELECT id FROM v WHERE a = repeat('p', 30) || 'a' AND b > '1' ORDER BY id;
+----
+7
+9
+
+# Rows with a NULL key column are not in the ART. Scans that leave a nullable key column without a key predicate
+# must not use the ART.
+
+statement ok
+CREATE TABLE n (a INTEGER, b INTEGER, c INTEGER NOT NULL, id INTEGER);
+
+statement ok
+INSERT INTO n SELECT i % 100, i % 7, i % 3, i FROM range(10000) r(i);
+
+statement ok
+INSERT INTO n VALUES (5, NULL, 1, -1), (NULL, 3, 1, -2);
+
+statement ok
+CREATE INDEX n_idx ON n (a, c, b);
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM n WHERE a = 5 AND c = 1;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT count(*) FROM n WHERE a = 5 AND c = 1;
+----
+34
+
+query I
+SELECT id FROM n WHERE a = 5 AND c = 1 AND b IS NULL;
+----
+-1
+
+query II
+EXPLAIN ANALYZE SELECT id FROM n WHERE a = 5 AND c = 1 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT id FROM n WHERE a = 5 AND c = 1 AND b = 3 ORDER BY id;
+----
+2005
+4105
+6205
+8305
+
+statement ok
+DROP INDEX n_idx;
+
+# An expression over a NOT NULL column can still be NULL.
+
+statement ok
+CREATE INDEX n_idx ON n (b, (nullif(c, 1)));
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM n WHERE b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT count(*) FROM n WHERE b = 3;
+----
+1430
+
+# A key predicate that does not fit index_scan_max_count still rejects NULL, so the prefix can use the ART.
+
+statement ok
+CREATE TABLE m (a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO m VALUES (1, 1), (1, 2), (1, NULL), (2, 1);
+
+statement ok
+CREATE INDEX m_idx ON m (a, b);
+
+statement ok
+SET index_scan_percentage = 0;
+
+statement ok
+SET index_scan_max_count = 3;
+
+query II
+EXPLAIN ANALYZE SELECT b FROM m WHERE a = 1 AND b IN (1, 2, 4, 8);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT b FROM m WHERE a = 1 AND b IN (1, 2, 4, 8) ORDER BY b;
+----
+1
+2
+
+query II
+EXPLAIN ANALYZE SELECT b FROM m WHERE a = 1;
+----
+analyzed_plan	<REGEX>:.*Type: Sequential Scan.*
+
+query I
+SELECT b FROM m WHERE a = 1 ORDER BY b NULLS LAST;
+----
+1
+2
+NULL
+
+statement ok
+RESET index_scan_percentage;
+
+statement ok
+RESET index_scan_max_count;
+
+# An ART loaded from disk.
+
+statement ok
+CHECKPOINT;
+
+restart
+
+query II
+EXPLAIN ANALYZE SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query I
+SELECT s FROM t WHERE a = 5 AND b = 3;
+----
+v53

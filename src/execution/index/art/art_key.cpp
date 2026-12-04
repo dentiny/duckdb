@@ -63,7 +63,7 @@ void ARTKey::CreateARTKey(ArenaAllocator &allocator, ARTKey &key, const char *va
 	ARTKey::CreateARTKey(allocator, key, string_t(value, UnsafeNumericCast<uint32_t>(strlen(value))));
 }
 
-ARTKey ARTKey::CreateKey(ArenaAllocator &allocator, Value &value, StorageVersion storage_version) {
+ARTKey ARTKey::CreateKey(ArenaAllocator &allocator, const Value &value, StorageVersion storage_version) {
 	const auto &type = value.type();
 	D_ASSERT(type.InternalType() == value.type().InternalType());
 
