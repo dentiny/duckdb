@@ -9,6 +9,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/index_map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -28,15 +29,16 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
-#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/parallel/async_result.hpp"
@@ -48,6 +50,7 @@
 #include "duckdb/storage/table/data_table_info.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
@@ -926,70 +929,102 @@ struct ComparisonCondition {
 	Value constant;
 };
 
-static bool CollectValuesAndComparisonsFromExpression(const Expression &expr, value_set_t &in_values,
+//! Collects the IN/equality values and the comparisons with constants on target_expr from the conjuncts of expr.
+static void CollectValuesAndComparisonsFromExpression(const Expression &expr, const Expression &target_expr,
+                                                      const LogicalType &key_type, value_set_t &in_values,
                                                       vector<ComparisonCondition> &comparisons) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
 	    expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
 		auto &op = expr.Cast<BoundOperatorExpression>();
-		if (op.GetChildren().empty() || op.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			return false;
+		auto &children = op.GetChildren();
+		if (children.empty() || !children[0]->Equals(target_expr)) {
+			return;
 		}
-		for (idx_t i = 1; i < op.GetChildren().size(); i++) {
-			if (op.GetChildren()[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-				return false;
+		vector<Value> values;
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (children[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+				return;
 			}
-			auto &value = op.GetChildren()[i]->Cast<BoundConstantExpression>().GetValue();
-			if (!value.IsNull()) {
-				in_values.insert(value);
+			auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
+			if (value.IsNull()) {
+				continue;
 			}
+			if (value.type() != key_type) {
+				return;
+			}
+			values.push_back(value);
 		}
-		return true;
+		in_values.insert(values.begin(), values.end());
+		return;
 	}
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &comp = expr.Cast<BoundFunctionExpression>();
 		Value val;
+		auto comparison_type = comp.GetExpressionType();
 		auto &left = BoundComparisonExpression::Left(comp);
 		auto &right = BoundComparisonExpression::Right(comp);
-		bool left_is_ref = left.GetExpressionClass() == ExpressionClass::BOUND_REF;
-		bool right_is_ref = right.GetExpressionClass() == ExpressionClass::BOUND_REF;
-		if (right.GetExpressionType() == ExpressionType::VALUE_CONSTANT && left_is_ref) {
+		if (right.GetExpressionType() == ExpressionType::VALUE_CONSTANT && left.Equals(target_expr)) {
 			val = right.Cast<BoundConstantExpression>().GetValue();
-		} else if (left.GetExpressionType() == ExpressionType::VALUE_CONSTANT && right_is_ref) {
+		} else if (left.GetExpressionType() == ExpressionType::VALUE_CONSTANT && right.Equals(target_expr)) {
 			val = left.Cast<BoundConstantExpression>().GetValue();
+			comparison_type = FlipComparisonExpression(comparison_type);
 		} else {
-			return false;
+			return;
 		}
-		if (val.IsNull()) {
-			return false;
+		if (val.IsNull() || val.type() != key_type) {
+			return;
 		}
-		if (comp.GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+		// IS NOT DISTINCT FROM a non-NULL constant selects the same rows as equality.
+		if (comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+			comparison_type = ExpressionType::COMPARE_EQUAL;
+		}
+		if (comparison_type == ExpressionType::COMPARE_EQUAL) {
 			in_values.insert(val);
 		}
-		comparisons.push_back({comp.GetExpressionType(), std::move(val)});
-		return true;
+		comparisons.push_back({comparison_type, std::move(val)});
+		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
 	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		// The index scan applies all filters to the fetched rows, so a conjunct without key values can be skipped.
 		auto &conj = expr.Cast<BoundConjunctionExpression>();
 		for (auto &child : conj.GetChildren()) {
-			if (!CollectValuesAndComparisonsFromExpression(*child, in_values, comparisons)) {
-				return false;
-			}
+			CollectValuesAndComparisonsFromExpression(*child, target_expr, key_type, in_values, comparisons);
 		}
-		return true;
+		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
+		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN &&
+		    BoundBetweenExpression::HasValidBindData(func)) {
+			auto &input = BoundBetweenExpression::Input(func);
+			auto &lower = BoundBetweenExpression::LowerBound(func);
+			auto &upper = BoundBetweenExpression::UpperBound(func);
+			if (lower.GetExpressionType() != ExpressionType::VALUE_CONSTANT ||
+			    upper.GetExpressionType() != ExpressionType::VALUE_CONSTANT || !input.Equals(target_expr)) {
+				return;
+			}
+			auto &lower_val = lower.Cast<BoundConstantExpression>().GetValue();
+			auto &upper_val = upper.Cast<BoundConstantExpression>().GetValue();
+			if (lower_val.IsNull() || upper_val.IsNull()) {
+				return;
+			}
+			if (lower_val.type() == key_type) {
+				comparisons.push_back({BoundBetweenExpression::LowerComparisonType(func), lower_val});
+			}
+			if (upper_val.type() == key_type) {
+				comparisons.push_back({BoundBetweenExpression::UpperComparisonType(func), upper_val});
+			}
+			return;
+		}
 		if (ExpressionFilter::IsRootOptionalExpression(func)) {
 			auto optional_child = ExpressionFilter::GetOptionalFilterChild(func);
-			return !optional_child ||
-			       CollectValuesAndComparisonsFromExpression(*optional_child, in_values, comparisons);
-		}
-		if (TableFilterFunctions::IsTableFilterFunction(func.Function())) {
-			return true;
+			if (optional_child) {
+				CollectValuesAndComparisonsFromExpression(*optional_child, target_expr, key_type, in_values,
+				                                          comparisons);
+			}
 		}
 	}
-	return false;
 }
 
 //! Check if a value qualifies against all extracted comparison conditions.
@@ -1022,7 +1057,7 @@ static bool ValueQualifies(const Value &value, const vector<ComparisonCondition>
 			passes = ValueOperations::NotDistinctFrom(value, comp.constant);
 			break;
 		default:
-			return true;
+			continue;
 		}
 		if (!passes) {
 			return false;
@@ -1031,99 +1066,154 @@ static bool ValueQualifies(const Value &value, const vector<ComparisonCondition>
 	return true;
 }
 
-static bool ExtractValuesFromExpression(const Expression &expr, const LogicalType &key_type, DataChunk &key_columns) {
+enum class ColumnPredicateKind : uint8_t { NONE, VALUES, RANGE };
+
+static ColumnPredicateKind ExtractColumnPredicate(const Expression &expr, const Expression &target_expr,
+                                                  const LogicalType &key_type, vector<Value> &values,
+                                                  ARTScanRange &range) {
 	value_set_t in_values;
 	vector<ComparisonCondition> comparisons;
-	if (!CollectValuesAndComparisonsFromExpression(expr, in_values, comparisons) || in_values.empty()) {
-		return false;
-	}
-	key_columns.Initialize(Allocator::DefaultAllocator(), {key_type}, in_values.size());
+	CollectValuesAndComparisonsFromExpression(expr, target_expr, key_type, in_values, comparisons);
 	for (const auto &value : in_values) {
-		if (!ValueQualifies(value, comparisons)) {
+		if (ValueQualifies(value, comparisons)) {
+			values.push_back(value);
+		}
+	}
+	if (!values.empty()) {
+		return ColumnPredicateKind::VALUES;
+	}
+	// Any bound selects a superset of the matching rows, and the optimizer already merges bounds on a column.
+	for (const auto &comp : comparisons) {
+		const auto is_lower = comp.type == ExpressionType::COMPARE_GREATERTHAN ||
+		                      comp.type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		const auto is_upper =
+		    comp.type == ExpressionType::COMPARE_LESSTHAN || comp.type == ExpressionType::COMPARE_LESSTHANOREQUALTO;
+		if (is_lower && range.lower.IsNull()) {
+			range.lower = comp.constant;
+			range.lower_inclusive = comp.type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		} else if (is_upper && range.upper.IsNull()) {
+			range.upper = comp.constant;
+			range.upper_inclusive = comp.type == ExpressionType::COMPARE_LESSTHANOREQUALTO;
+		}
+	}
+	return range.HasBounds() ? ColumnPredicateKind::RANGE : ColumnPredicateKind::NONE;
+}
+
+//! Returns the position of the column in the scan input, or an invalid index if the scan does not read it.
+static ProjectionIndex GetScanColumnIndex(const TableFunctionInitInput &input, const ColumnDefinition &col) {
+	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
+		auto &column_index = input.column_indexes[i];
+		if (column_index.IsVirtualColumn() || column_index.HasChildren() || column_index.HasType()) {
 			continue;
 		}
-		if (value.type() != key_type) {
-			return false;
-		}
-		key_columns.data[0].Append(value);
-	}
-	return key_columns.size() > 0;
-}
-
-static unique_ptr<IndexScanState> TryInitializeIndexScan(const IndexReadHandle<ART> &art, const Expression &index_expr,
-                                                         const ColumnDefinition &col, const TableFilter &filter,
-                                                         ProjectionIndex storage_index) {
-	auto &expr_filter = ExpressionFilter::GetExpressionFilter(filter, "TryInitializeIndexScan");
-	ColumnBinding binding(TableIndex(0), storage_index);
-	BoundColumnRefExpression bound_ref(col.Name(), col.Type(), binding);
-
-	auto key_columns = make_uniq<DataChunk>();
-	if (!ExtractValuesFromExpression(*expr_filter.expr, col.Type(), *key_columns)) {
-		auto filter_expr = expr_filter.ToExpression(bound_ref);
-		return art->TryInitializeScan(index_expr, *filter_expr);
-	}
-	if (key_columns->size() == 1) {
-		auto filter_expr =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, bound_ref.Copy(),
-		                                      make_uniq<BoundConstantExpression>(key_columns->GetValue(0, 0)));
-		return art->TryInitializeScan(index_expr, *filter_expr);
-	}
-
-	if (!bound_ref.Equals(index_expr)) {
-		return nullptr;
-	}
-	return art->InitializeBatchScan(std::move(key_columns));
-}
-
-bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
-                  TableFilterSet &filter_set, RowIdVectorOutput &row_ids) {
-	row_ids.Reset();
-	// FIXME: No support for index scans on compound ARTs.
-	// See note above on multi-filter support.
-	if (art->UnboundExpressionCount() > 1) {
-		return false;
-	}
-
-	auto index_expr = art->CopyUnboundExpression(0);
-	auto indexed_columns = art->GetColumnIds();
-
-	// NOTE: We do not push down multi-column filters, e.g., 42 = a + b.
-	if (indexed_columns.size() != 1) {
-		return false;
-	}
-
-	// Get ART column. GetColumnIds returns physical column IDs, which skip generated columns.
-	auto &col = column_list.GetColumn(PhysicalIndex(indexed_columns[0]));
-
-	// The indexes of the filters match input.column_indexes, which are: i -> column_index.
-	// Try to find a filter on the ART column.
-	ProjectionIndex storage_index;
-	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
-		if (input.column_indexes[i].ToLogical() == col.Logical()) {
-			storage_index = ProjectionIndex(i);
-			break;
+		if (column_index.ToLogical() == col.Logical()) {
+			return ProjectionIndex(i);
 		}
 	}
+	return ProjectionIndex();
+}
 
-	// No filter matches the ART column.
-	if (!storage_index.IsValid()) {
-		return false;
-	}
-
-	// A bound column reference in an unbound index expression is an ordinal into indexed_columns, which is not the
-	// column's position in this scan. Rebind the references to the ART column's position in the scan input.
-	index_expr = ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
-	    std::move(index_expr), [&](const BoundColumnRefExpression &colref) {
-		    return colref.WithBinding(ColumnBinding(colref.Binding().table_index, storage_index));
+//! Returns the single indexed_columns ordinal referenced by index_expr, or invalid if it references != 1 column.
+static optional_idx TryGetSingleColumnOrdinal(const Expression &index_expr) {
+	optional_idx ordinal;
+	bool multiple = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+	    index_expr, [&](const BoundColumnRefExpression &colref) {
+		    const auto col_idx = colref.Binding().column_index.GetIndex();
+		    if (!ordinal.IsValid()) {
+			    ordinal = col_idx;
+		    } else if (ordinal.GetIndex() != col_idx) {
+			    multiple = true;
+		    }
 	    });
+	return multiple ? optional_idx() : ordinal;
+}
 
-	// Try to find a matching filter for the column.
+//! Extracts the key predicate on the ART's expression at expr_idx from the filter on its column.
+//! Sets is_not_null_column if the expression is a column with a NOT NULL constraint.
+static ColumnPredicateKind ExtractIndexExpressionPredicate(const IndexReadHandle<ART> &art, idx_t expr_idx,
+                                                           const ColumnList &column_list,
+                                                           const logical_index_set_t &not_null_columns,
+                                                           const TableFunctionInitInput &input,
+                                                           const TableFilterSet &filter_set, vector<Value> &values,
+                                                           ARTScanRange &range, bool &is_not_null_column) {
+	D_ASSERT(art->unbound_expressions[expr_idx]);
+	auto &index_expr = *art->unbound_expressions[expr_idx];
+	auto col_ordinal = TryGetSingleColumnOrdinal(index_expr);
+	if (!col_ordinal.IsValid()) {
+		return ColumnPredicateKind::NONE;
+	}
+	// The binding is an ordinal into indexed_columns, not necessarily the order of the index expressions.
+	auto &col = column_list.GetColumn(PhysicalIndex(art->GetColumnIds()[col_ordinal.GetIndex()]));
+	// An expression over a NOT NULL column can still be NULL, e.g., nullif(a, 0).
+	is_not_null_column = index_expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	                     not_null_columns.find(col.Logical()) != not_null_columns.end();
+	auto storage_index = GetScanColumnIndex(input, col);
+	if (!storage_index.IsValid()) {
+		return ColumnPredicateKind::NONE;
+	}
 	auto filter = filter_set.TryGetFilterByColumnIndex(storage_index);
 	if (!filter) {
-		return false;
+		return ColumnPredicateKind::NONE;
 	}
+	auto &expr_filter = ExpressionFilter::GetExpressionFilter(*filter, "ExtractIndexExpressionPredicate");
+	// Filter expressions reference their column as #0.
+	auto target_expr = ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
+	    index_expr.Copy(), [&](const BoundColumnRefExpression &ref) {
+		    return make_uniq<BoundReferenceExpression>(ref.GetReturnType(), 0ULL);
+	    });
+	return ExtractColumnPredicate(*expr_filter.expr, *target_expr, art->GetLogicalTypes()[expr_idx], values, range);
+}
 
-	auto scan_state = TryInitializeIndexScan(art, *index_expr, col, *filter, storage_index);
+//! Initializes a scan on a prefix of the ART's expressions (equality/IN values plus an optional trailing range).
+static unique_ptr<IndexScanState> TryInitializeARTScan(const IndexReadHandle<ART> &art, const ColumnList &column_list,
+                                                       const logical_index_set_t &not_null_columns,
+                                                       const TableFunctionInitInput &input,
+                                                       const TableFilterSet &filter_set, idx_t max_count) {
+	if (max_count == 0) {
+		return nullptr;
+	}
+	vector<vector<Value>> prefix_values;
+	ARTScanRange trailing_range;
+	idx_t prefix_count = 1;
+	bool prefix_done = false;
+	for (idx_t expr_idx = 0; expr_idx < art->UnboundExpressionCount(); expr_idx++) {
+		vector<Value> values;
+		ARTScanRange range;
+		bool is_not_null_column = false;
+		auto kind = ExtractIndexExpressionPredicate(art, expr_idx, column_list, not_null_columns, input, filter_set,
+		                                            values, range, is_not_null_column);
+		if (!prefix_done) {
+			if (kind == ColumnPredicateKind::VALUES && values.size() <= max_count / prefix_count) {
+				prefix_count *= values.size();
+				prefix_values.push_back(std::move(values));
+				continue;
+			}
+			prefix_done = true;
+			if (kind == ColumnPredicateKind::RANGE) {
+				// TODO: Expand small bounded integral ranges (e.g., dense IN rewritten to >= AND <= by
+				// FilterCombiner) on non-trailing columns when subsequent index columns also have filters.
+				trailing_range = std::move(range);
+				continue;
+			}
+		}
+		// Rows with a NULL key column are not in the ART. A key predicate rejects NULL.
+		// TODO: Index NULLs in the ART to lift this restriction and to support IS NULL lookups.
+		if (kind == ColumnPredicateKind::NONE && !is_not_null_column) {
+			return nullptr;
+		}
+	}
+	if (prefix_values.empty() && !trailing_range.HasBounds()) {
+		return nullptr;
+	}
+	return art->InitializeScan(std::move(prefix_values), std::move(trailing_range));
+}
+
+static bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list,
+                         const logical_index_set_t &not_null_columns, TableFunctionInitInput &input,
+                         const TableFilterSet &filter_set, idx_t max_count, RowIdVectorOutput &row_ids) {
+	row_ids.Reset();
+	auto scan_state = TryInitializeARTScan(art, column_list, not_null_columns, input, filter_set, max_count);
 	if (!scan_state) {
 		return false;
 	}
@@ -1163,10 +1253,8 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 
 	auto &filter_set = *input.filters;
 
-	// Scan one ART with the filter on its column. The index scan applies all filters to the fetched rows.
-	// FIXME: For multiple filters, i.e., a = 11 AND b = 24, we could also
-	// 1. Scan the ARTs for a = 11 and b = 24, and intersect the row IDs.
-	// 2. (Reorder and) scan a single ART with a compound key of (a, b).
+	// Scan one ART with the filters on its columns. The index scan applies all filters to the fetched rows.
+	// FIXME: For multiple filters on separate ARTs (a = 11 AND b = 24), we could scan both and intersect row IDs.
 	// FIXME: We use the first ART within the thresholds, not the most selective one. Each failed probe can scan up
 	// to max_count row IDs before falling back to a table scan.
 	if (filter_set.ColumnFilterCount() == 0) {
@@ -1187,6 +1275,12 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 	auto max_count = MaxValue(scan_max_count, total_rows_from_percentage);
 
 	auto &column_list = duck_table.GetColumns();
+	logical_index_set_t not_null_columns;
+	for (auto &constraint : duck_table.GetConstraints()) {
+		if (constraint->type == ConstraintType::NOT_NULL) {
+			not_null_columns.insert(constraint->Cast<NotNullConstraint>().index);
+		}
+	}
 	bool index_scan = false;
 	RowIdVectorOutput row_ids(max_count);
 
@@ -1213,7 +1307,7 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 		}
 		{
 			auto index = entry->GetReadHandle<ART>();
-			index_scan = TryScanIndex(index, column_list, input, filter_set, row_ids);
+			index_scan = TryScanIndex(index, column_list, not_null_columns, input, filter_set, max_count, row_ids);
 		}
 		if (index_scan) {
 			// found an index - break
