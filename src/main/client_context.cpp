@@ -56,12 +56,15 @@
 // code adapted from Apple's example
 // https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment#Determine-Whether-Your-App-Is-Running-as-a-Translated-Binary
 static bool OsxRosettaIsActive() {
-	int ret = 0;
-	size_t size = sizeof(ret);
-	if (sysctlbyname("sysctl.proc_translated", &ret, &size, NULL, 0)) {
-		return false;
-	}
-	return ret == 1;
+	static const bool is_rosetta = []() {
+		int ret = 0;
+		size_t size = sizeof(ret);
+		if (sysctlbyname("sysctl.proc_translated", &ret, &size, NULL, 0)) {
+			return false;
+		}
+		return ret == 1;
+	}();
+	return is_rosetta;
 }
 
 #endif
