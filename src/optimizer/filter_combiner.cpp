@@ -7,6 +7,7 @@
 #include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/optimizer/in_clause_rewriter.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/rule/like_optimizations.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -799,44 +800,56 @@ FilterPushdownResult FilterCombiner::TryPushdownLikeFilter(TableFilterSet &table
 	}
 	auto &func = expr.Cast<BoundFunctionExpression>();
 	auto &function_name = func.Function().GetName();
-	const bool case_insensitive = function_name == "~~*";
-	if (function_name != "~~" && !case_insensitive) {
+	const bool is_escape = function_name == LikeEscapeFun::Name || function_name == IlikeEscapeFun::Name;
+	const bool case_insensitive = function_name == ILikeFun::Name || function_name == IlikeEscapeFun::Name;
+	if (!is_escape && !case_insensitive && function_name != LikeFun::Name) {
 		return FilterPushdownResult::NO_PUSHDOWN;
 	}
-	if (func.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-	    func.GetChildren()[1]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-		// we need col LIKE 'literal' in order to generate extra filters
+	const idx_t expected_children = is_escape ? 3 : 2;
+	if (func.GetChildren().size() != expected_children ||
+	    func.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    func.GetChildren()[1]->GetExpressionType() != ExpressionType::VALUE_CONSTANT ||
+	    (is_escape && func.GetChildren()[2]->GetExpressionType() != ExpressionType::VALUE_CONSTANT)) {
+		// we need col LIKE 'literal' [ESCAPE 'char'] in order to generate extra filters
 		return FilterPushdownResult::NO_PUSHDOWN;
 	}
 
-	//! This is a like function.
 	auto &column_ref = func.GetChildren()[0]->Cast<BoundColumnRefExpression>();
 	auto &constant_value_expr = func.GetChildren()[1]->Cast<BoundConstantExpression>();
 	auto proj_index = column_ref.Binding().column_index;
 
-	if (constant_value_expr.GetValue().IsNull()) {
+	if (column_ref.GetReturnType().id() != LogicalTypeId::VARCHAR || constant_value_expr.GetValue().IsNull() ||
+	    constant_value_expr.GetValue().type().id() != LogicalTypeId::VARCHAR) {
 		return FilterPushdownResult::NO_PUSHDOWN;
 	}
+
 	auto &like_string = StringValue::Get(constant_value_expr.GetValue());
-	if (like_string[0] == '%' || like_string[0] == '_') {
-		//! If the like starts with a special character we have no fixed prefix so nothing to pushdown
+	string prefix;
+	bool equality = false;
+	if (is_escape) {
+		auto &escape_value_expr = func.GetChildren()[2]->Cast<BoundConstantExpression>();
+		if (escape_value_expr.GetValue().IsNull() ||
+		    escape_value_expr.GetValue().type().id() != LogicalTypeId::VARCHAR) {
+			return FilterPushdownResult::NO_PUSHDOWN;
+		}
+		if (!TryExtractLikePrefix(like_string, StringValue::Get(escape_value_expr.GetValue()), case_insensitive, prefix,
+		                          equality)) {
+			return FilterPushdownResult::NO_PUSHDOWN;
+		}
+	} else if (!TryExtractLikePrefix(like_string, string(), case_insensitive, prefix, equality)) {
 		return FilterPushdownResult::NO_PUSHDOWN;
 	}
-	string prefix;
-	bool equality = true;
-	for (char const &c : like_string) {
-		if (c == '%' || c == '_') {
-			equality = false;
-			break;
-		}
-		prefix += c;
-	}
+
 	if (equality && !case_insensitive) {
 		//! If the LIKE has no special characters we can turn it into an equality and push that down
 		auto equal_filter =
-		    CreateComparisonExpression(*func.GetChildren()[0], ExpressionType::COMPARE_EQUAL, Value(prefix));
+		    CreateComparisonExpression(*func.GetChildren()[0], ExpressionType::COMPARE_EQUAL, Value(std::move(prefix)));
 		table_filters.PushFilter(proj_index, make_uniq<ExpressionFilter>(std::move(equal_filter)));
 		return FilterPushdownResult::PUSHED_DOWN_FULLY;
+	}
+	if (prefix.empty()) {
+		//! If the like starts with a special character we have no fixed prefix so nothing to pushdown
+		return FilterPushdownResult::NO_PUSHDOWN;
 	}
 	if (case_insensitive) {
 		string min_prefix;
@@ -859,8 +872,8 @@ FilterPushdownResult FilterCombiner::TryPushdownLikeFilter(TableFilterSet &table
 	    CreateComparisonExpression(*func.GetChildren()[0], ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value(prefix));
 	table_filters.PushFilter(proj_index, make_uniq<ExpressionFilter>(std::move(lower_bound)));
 	if (Utf8Proc::FindNextLegalUTF8(prefix)) {
-		auto upper_bound =
-		    CreateComparisonExpression(*func.GetChildren()[0], ExpressionType::COMPARE_LESSTHAN, Value(prefix));
+		auto upper_bound = CreateComparisonExpression(*func.GetChildren()[0], ExpressionType::COMPARE_LESSTHAN,
+		                                              Value(std::move(prefix)));
 		table_filters.PushFilter(proj_index, make_uniq<ExpressionFilter>(std::move(upper_bound)));
 	}
 	return FilterPushdownResult::PUSHED_DOWN_PARTIALLY;

@@ -1,0 +1,548 @@
+# name: test/optimizer/like_escape_optimizer.test
+# description: Test LIKE / ILIKE ... ESCAPE optimization rules and filter pushdown
+# group: [optimizer]
+
+statement ok
+CREATE TABLE test(s VARCHAR);
+
+statement ok
+INSERT INTO test VALUES ('AAA'), ('zzz');
+
+statement ok
+SET explain_output = 'OPTIMIZED_ONLY';
+
+# constant literal with ESCAPE -> equality
+query II nosort eq_escaped_underscore
+EXPLAIN SELECT s LIKE 'a\_b' ESCAPE '\' FROM test
+----
+
+query II nosort eq_escaped_underscore
+EXPLAIN SELECT s = 'a_b' FROM test
+----
+
+query II nosort eq_escaped_percent
+EXPLAIN SELECT s LIKE 'a\%b' ESCAPE '\' FROM test
+----
+
+query II nosort eq_escaped_percent
+EXPLAIN SELECT s = 'a%b' FROM test
+----
+
+query II nosort eq_escape_is_percent
+EXPLAIN SELECT s LIKE 'abc%%' ESCAPE '%' FROM test
+----
+
+query II nosort eq_escape_is_percent
+EXPLAIN SELECT s = 'abc%' FROM test
+----
+
+query II nosort eq_empty
+EXPLAIN SELECT s LIKE '' ESCAPE '\' FROM test
+----
+
+query II nosort eq_empty
+EXPLAIN SELECT s = '' FROM test
+----
+
+# prefix with ESCAPE -> prefix()
+query II nosort prefix_plain
+EXPLAIN SELECT s LIKE 'usr01230%' ESCAPE '\' FROM test
+----
+
+query II nosort prefix_plain
+EXPLAIN SELECT prefix(s, 'usr01230') FROM test
+----
+
+query II nosort prefix_escaped
+EXPLAIN SELECT s LIKE 'usr\_01%' ESCAPE '\' FROM test
+----
+
+query II nosort prefix_escaped
+EXPLAIN SELECT prefix(s, 'usr_01') FROM test
+----
+
+query II nosort prefix_escaped
+EXPLAIN SELECT s LIKE 'usr\_01%%%' ESCAPE '\' FROM test
+----
+
+# suffix with ESCAPE -> suffix()
+query II nosort suffix_escaped
+EXPLAIN SELECT s LIKE '%\_end' ESCAPE '\' FROM test
+----
+
+query II nosort suffix_escaped
+EXPLAIN SELECT suffix(s, '_end') FROM test
+----
+
+# contains with ESCAPE -> contains()
+query II nosort contains_escaped
+EXPLAIN SELECT s LIKE '%\_mid%' ESCAPE '\' FROM test
+----
+
+query II nosort contains_escaped
+EXPLAIN SELECT contains(s, '_mid') FROM test
+----
+
+# NOT LIKE ... ESCAPE and not_like_escape()
+query II nosort neq_escaped
+EXPLAIN SELECT s NOT LIKE 'a\_b' ESCAPE '\' FROM test
+----
+
+query II nosort neq_escaped
+EXPLAIN SELECT not_like_escape(s, 'a\_b', '\') FROM test
+----
+
+query II nosort neq_escaped
+EXPLAIN SELECT s <> 'a_b' FROM test
+----
+
+query II nosort not_prefix_escaped
+EXPLAIN SELECT s NOT LIKE 'usr\_01%' ESCAPE '\' FROM test
+----
+
+query II nosort not_prefix_escaped
+EXPLAIN SELECT not_like_escape(s, 'usr\_01%', '\') FROM test
+----
+
+query II nosort not_prefix_escaped
+EXPLAIN SELECT NOT(prefix(s, 'usr_01')) FROM test
+----
+
+query II nosort not_suffix_escaped
+EXPLAIN SELECT not_like_escape(s, '%\_end', '\') FROM test
+----
+
+query II nosort not_suffix_escaped
+EXPLAIN SELECT NOT(suffix(s, '_end')) FROM test
+----
+
+query II nosort not_contains_escaped
+EXPLAIN SELECT not_like_escape(s, '%\_mid%', '\') FROM test
+----
+
+query II nosort not_contains_escaped
+EXPLAIN SELECT NOT(contains(s, '_mid')) FROM test
+----
+
+# general pattern without escaped wildcards -> plain LIKE / ILIKE
+query II nosort general_like
+EXPLAIN SELECT s LIKE 'usr01%foo%' ESCAPE '\' FROM test
+----
+
+query II nosort general_like
+EXPLAIN SELECT s LIKE 'usr01%foo%' FROM test
+----
+
+query II nosort general_like_unescaped
+EXPLAIN SELECT s LIKE 'a\\b%c%' ESCAPE '\' FROM test
+----
+
+query II nosort general_like_unescaped
+EXPLAIN SELECT s LIKE 'a\b%c%' FROM test
+----
+
+query II nosort general_ilike
+EXPLAIN SELECT s ILIKE 'usr01%' ESCAPE '\' FROM test
+----
+
+query II nosort general_ilike
+EXPLAIN SELECT s ILIKE 'usr01%' FROM test
+----
+
+# empty escape string folds ILIKE pattern consistently with non-empty escape
+query II nosort general_ilike_empty_escape
+EXPLAIN SELECT s ILIKE 'USR01%' ESCAPE '' FROM test
+----
+
+query II nosort general_ilike_empty_escape
+EXPLAIN SELECT s ILIKE 'usr01%' FROM test
+----
+
+# escape char is '_' -> 'abc_%' is constant 'abc%'
+query II nosort eq_escape_is_underscore
+EXPLAIN SELECT s LIKE 'abc_%' ESCAPE '_' FROM test
+----
+
+query II nosort eq_escape_is_underscore
+EXPLAIN SELECT s = 'abc%' FROM test
+----
+
+# prefix pushdown into table scan filters
+query II nosort pushdown_prefix
+EXPLAIN SELECT s FROM test WHERE s LIKE 'usr\_01%' ESCAPE '\'
+----
+
+query II nosort pushdown_prefix
+EXPLAIN SELECT s FROM test WHERE prefix(s, 'usr_01')
+----
+
+# partial prefix pushdown for general patterns with escaped wildcards
+query II
+EXPLAIN SELECT s FROM test WHERE s LIKE 'usr\_01%foo%' ESCAPE '\'
+----
+logical_opt	<REGEX>:.*like_escape.*s >= 'usr_01'.*s < 'usr_02'.*
+
+query II
+EXPLAIN SELECT s FROM test WHERE s ILIKE 'usr\_01%' ESCAPE '\'
+----
+logical_opt	<REGEX>:.*ilike_escape.*s >= 'USR_01'.*s < 'usr_02'.*
+
+# invalid escape or dangling trailing escape must NOT be rewritten or pushed down
+query II
+EXPLAIN SELECT s FROM test WHERE s LIKE 'abc%#' ESCAPE '#'
+----
+logical_opt	<!REGEX>:.*s >= 'abc'.*
+
+query II
+EXPLAIN SELECT s FROM test WHERE s LIKE 'abc%' ESCAPE '**'
+----
+logical_opt	<!REGEX>:.*s >= 'abc'.*
+
+# correctness with ART index and edge cases
+statement ok
+CREATE TABLE indexed_users(id INTEGER PRIMARY KEY, username VARCHAR);
+
+statement ok
+CREATE INDEX idx_username ON indexed_users(username);
+
+statement ok
+INSERT INTO indexed_users VALUES
+	(1, 'usr01230_a'),
+	(2, 'usr01230_b'),
+	(3, 'usr01231_a'),
+	(4, 'usr_01_foo_end'),
+	(5, 'usrX01_foo_end'),
+	(6, 'USR_01_bar'),
+	(7, 'a%b'),
+	(8, 'a_b'),
+	(9, 'axb'),
+	(10, 'abc%'),
+	(11, 'abc'),
+	(12, ''),
+	(13, chr(0) || 'abc'),
+	(14, '%'),
+	(15, NULL);
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'usr01230%' ESCAPE '\' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'usr\_01%' ESCAPE '\' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'usr\_01%foo%' ESCAPE '\' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM indexed_users WHERE username ILIKE 'usr\_01%' ESCAPE '\' ORDER BY id
+----
+4
+6
+
+query I
+SELECT id FROM indexed_users WHERE username ILIKE 'usr01230%' ESCAPE '\' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'a\%b' ESCAPE '\' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'a\_b' ESCAPE '\' ORDER BY id
+----
+8
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'abc%%' ESCAPE '%' ORDER BY id
+----
+10
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE '%\_end' ESCAPE '\' ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE '%\_foo\_%' ESCAPE '\' ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE '' ESCAPE '\' ORDER BY id
+----
+12
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE '%' ESCAPE '\' ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+
+query I
+SELECT id FROM indexed_users WHERE username NOT LIKE 'usr\_01%' ESCAPE '\' AND id IN (4, 5, 15) ORDER BY id
+----
+5
+
+query I
+SELECT id FROM indexed_users WHERE not_like_escape(username, 'a\_b', '\') AND id IN (7, 8, 9, 15) ORDER BY id
+----
+7
+9
+
+query I
+SELECT id FROM indexed_users WHERE not_ilike_escape(username, 'usr\_01%', '\') AND id IN (4, 5, 6, 15) ORDER BY id
+----
+5
+
+query I
+SELECT id FROM indexed_users WHERE username NOT ILIKE 'usr01230%' ESCAPE '\' AND id IN (1, 3, 15) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'abc_%' ESCAPE '_' ORDER BY id
+----
+10
+
+# empty escape string vs NUL byte escape
+query I
+SELECT id FROM indexed_users WHERE username LIKE (chr(0) || '%') ESCAPE chr(0) ORDER BY id
+----
+14
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE (chr(0) || '%') ESCAPE '' ORDER BY id
+----
+13
+
+# NULL pattern / escape folds to NULL without throwing even with invalid escape or pattern
+query I
+SELECT id FROM indexed_users WHERE username LIKE NULL ESCAPE '**'
+----
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'abc#' ESCAPE NULL
+----
+
+# NULL pattern / escape folded during optimization must not drop a throwing left operand
+statement error
+SELECT s::INTEGER::VARCHAR LIKE (CASE WHEN false THEN s ELSE NULL::VARCHAR END) ESCAPE '\' FROM test
+----
+Conversion Error
+
+statement error
+SELECT s::INTEGER::VARCHAR LIKE 'abc' ESCAPE (CASE WHEN false THEN s ELSE NULL::VARCHAR END) FROM test
+----
+Conversion Error
+
+# dangling trailing escape: mismatching rows return false, matching prefix throws
+statement ok
+CREATE TABLE dangling_test(s VARCHAR);
+
+statement ok
+INSERT INTO dangling_test VALUES ('xyz');
+
+query I
+SELECT s FROM dangling_test WHERE s LIKE 'abc%#' ESCAPE '#'
+----
+
+statement ok
+INSERT INTO dangling_test VALUES ('abcd');
+
+statement error
+SELECT s FROM dangling_test WHERE s LIKE 'abc%#' ESCAPE '#'
+----
+Like pattern must not end with escape character
+
+statement error
+SELECT s FROM dangling_test WHERE s LIKE 'ab%' ESCAPE '%'
+----
+Like pattern must not end with escape character
+
+statement error
+SELECT s FROM dangling_test WHERE s LIKE '%' ESCAPE '%'
+----
+Like pattern must not end with escape character
+
+# invalid escape string throws only when evaluated on a non-NULL row
+statement error
+SELECT s FROM dangling_test WHERE s LIKE 'abc%' ESCAPE '**'
+----
+Invalid escape string
+
+# unreachable invalid patterns do not fail at planning time
+query I
+SELECT CASE WHEN false THEN s LIKE 'abc#' ESCAPE '#' END FROM dangling_test LIMIT 1
+----
+NULL
+
+query I
+SELECT CASE WHEN false THEN s LIKE 'abc%' ESCAPE '**' END FROM dangling_test LIMIT 1
+----
+NULL
+
+# case-insensitive escape char folding for ILIKE ... ESCAPE (including Unicode -> ASCII lowercase)
+query I
+SELECT id FROM indexed_users WHERE username ILIKE 'aX%b' ESCAPE 'X' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM indexed_users WHERE username ILIKE 'aİ%b' ESCAPE 'i' ORDER BY id
+----
+7
+
+# pure-ASCII column with Unicode characters that fold to ASCII under ILIKE ... ESCAPE '' and ESCAPE '\'
+statement ok
+CREATE TABLE ascii_only(id INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO ascii_only VALUES (1, 'ai'), (2, 'ak'), (3, 'ax');
+
+query I
+SELECT id FROM ascii_only WHERE s ILIKE 'aİ' ESCAPE '' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM ascii_only WHERE s ILIKE 'aİ' ESCAPE '\' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM ascii_only WHERE s ILIKE 'aK' ESCAPE '' ORDER BY id
+----
+2
+
+# constant pattern with non-constant escape must stay unrewritten
+statement ok
+CREATE TABLE dynamic_escape(id INTEGER, s VARCHAR, esc VARCHAR);
+
+statement ok
+INSERT INTO dynamic_escape VALUES (1, 'a_b', '\'), (2, 'axb', '\'), (3, 'a\xb', '!');
+
+query I
+SELECT id FROM dynamic_escape WHERE s LIKE 'a\_b' ESCAPE esc ORDER BY id
+----
+1
+3
+
+# FilterCombiner case-insensitive prefix pushdown for Unicode -> ASCII folded patterns
+query II
+EXPLAIN SELECT s FROM test WHERE s ILIKE 'aİ%' ESCAPE ''
+----
+logical_opt	<REGEX>:.*s >= 'AI'.*s < 'aı'.*
+
+query I
+SELECT id FROM ascii_only WHERE s ILIKE 'aİ%' ESCAPE '' ORDER BY id
+----
+1
+
+query II
+EXPLAIN SELECT s FROM test WHERE s ILIKE 'aİ\_%' ESCAPE '\'
+----
+logical_opt	<REGEX>:.*ilike_escape.*s >= 'AI_'.*s < 'aİ`'.*
+
+# not_like_escape with pure '%' preserves NULL
+query II
+SELECT id, not_like_escape(username, '%', '\') FROM indexed_users WHERE id IN (1, 15) ORDER BY id
+----
+1	false
+15	NULL
+
+# combinable collation compatibility (must not double-apply nocase())
+statement ok
+CREATE TABLE collated(id INTEGER, s VARCHAR COLLATE NOCASE);
+
+statement ok
+INSERT INTO collated VALUES (1, 'Usr_01_a'), (2, 'usrX01_a'), (3, 'A_B'), (4, 'AxB');
+
+query II
+EXPLAIN SELECT s LIKE 'usr\_01%' ESCAPE '\' FROM collated
+----
+logical_opt	<!REGEX>:.*nocase\(nocase\(.*
+
+query II
+EXPLAIN SELECT s LIKE 'usr%a' ESCAPE '\' FROM collated
+----
+logical_opt	<!REGEX>:.*nocase\(nocase\(.*
+
+query I
+SELECT id FROM collated WHERE s LIKE 'usr\_01%' ESCAPE '\' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM collated WHERE s LIKE 'usr%a' ESCAPE '\' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM collated WHERE s LIKE 'aX_b' ESCAPE 'X' ORDER BY id
+----
+3
+
+# non-combinable collation keeps binary LIKE matching semantics
+statement ok
+CREATE TABLE collated_nfc(id INTEGER, s VARCHAR COLLATE NFC);
+
+statement ok
+INSERT INTO collated_nfc VALUES (1, 'e' || chr(769)), (2, 'é');
+
+query I
+SELECT id FROM collated_nfc WHERE s LIKE 'é' ESCAPE '\' ORDER BY id
+----
+2
+
+# default_collation and explicit COLLATE "C" with serializer verification
+statement ok
+SET default_collation = 'nocase';
+
+query II
+EXPLAIN SELECT username LIKE 'usr\_01%' ESCAPE '\' FROM indexed_users
+----
+logical_opt	<!REGEX>:.*nocase\(nocase\(.*
+
+query I
+SELECT id FROM indexed_users WHERE username LIKE 'USR\_01%' ESCAPE '\' ORDER BY id
+----
+4
+6
+
+statement ok
+SET debug_verify_serializer = true;
+
+query I
+SELECT id FROM indexed_users WHERE username COLLATE "C" LIKE 'usr\_01%' ESCAPE '\' ORDER BY id
+----
+4
+
+statement ok
+RESET debug_verify_serializer;
+
+statement ok
+RESET default_collation;
