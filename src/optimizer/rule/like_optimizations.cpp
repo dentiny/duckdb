@@ -320,19 +320,11 @@ unique_ptr<Expression> LikeEscapeOptimizationRule::Apply(LogicalOperator &op, ve
 	auto &escape_expr = bindings[3].get().Cast<BoundConstantExpression>();
 	D_ASSERT(root.GetChildren().size() == 3);
 
-	if (root.GetReturnType().id() != LogicalTypeId::BOOLEAN ||
-	    root.GetChildren()[0]->GetReturnType().id() != LogicalTypeId::VARCHAR) {
-		return nullptr;
-	}
 	if (pattern_expr.GetValue().IsNull() || escape_expr.GetValue().IsNull()) {
 		if (root.GetChildren()[0]->CanThrow() || root.GetChildren()[0]->IsVolatile()) {
 			return nullptr;
 		}
 		return make_uniq<BoundConstantExpression>(Value(root.GetReturnType()));
-	}
-	if (pattern_expr.GetValue().type().id() != LogicalTypeId::VARCHAR ||
-	    escape_expr.GetValue().type().id() != LogicalTypeId::VARCHAR) {
-		return nullptr;
 	}
 
 	const auto &func_name = root.Function().GetName();
@@ -340,37 +332,23 @@ unique_ptr<Expression> LikeEscapeOptimizationRule::Apply(LogicalOperator &op, ve
 	const bool is_not_like = func_name == NotLikeEscapeFun::Name || func_name == NotIlikeEscapeFun::Name;
 	const auto &pattern = StringValue::Get(pattern_expr.GetValue());
 	const auto &escape = StringValue::Get(escape_expr.GetValue());
-	auto pattern_type = pattern_expr.GetReturnType();
-	auto &children = root.GetChildrenMutable();
-
-	if (is_ilike) {
-		string unescaped;
-		bool has_escaped_wildcard = false;
-		bool valid = ScanLikePattern(pattern, escape, true, [&](LikeTokenType type, char ch) {
-			if (type == LikeTokenType::LITERAL && (ch == '%' || ch == '_')) {
-				has_escaped_wildcard = true;
-			}
-			if (!has_escaped_wildcard) {
-				unescaped.push_back(ch);
-			}
-		});
-		if (!valid || has_escaped_wildcard) {
-			return nullptr;
-		}
-		return BindLikeTargetFunction(GetContext(), is_not_like ? NotILikeFun::Name : ILikeFun::Name,
-		                              std::move(children[0]), std::move(unescaped), pattern_type, false, true);
-	}
 
 	auto shape = LikePatternShape::CONSTANT;
 	bool has_escaped_wildcard = false;
 	string literal;
 	string unescaped;
-	bool valid = ScanLikePattern(pattern, escape, false, [&](LikeTokenType type, char ch) {
+	bool valid = ScanLikePattern(pattern, escape, is_ilike, [&](LikeTokenType type, char ch) {
+		if (type == LikeTokenType::LITERAL && (ch == '%' || ch == '_')) {
+			has_escaped_wildcard = true;
+		}
+		if (!has_escaped_wildcard) {
+			unescaped.push_back(ch);
+		}
+		if (is_ilike) {
+			return;
+		}
 		switch (type) {
 		case LikeTokenType::LITERAL:
-			if (ch == '%' || ch == '_') {
-				has_escaped_wildcard = true;
-			}
 			if (shape == LikePatternShape::LEADING_PERCENT) {
 				shape = LikePatternShape::SUFFIX;
 			} else if (shape == LikePatternShape::PREFIX || shape == LikePatternShape::CONTAINS) {
@@ -391,36 +369,33 @@ unique_ptr<Expression> LikeEscapeOptimizationRule::Apply(LogicalOperator &op, ve
 			shape = LikePatternShape::GENERAL;
 			break;
 		}
-		if (!has_escaped_wildcard) {
-			unescaped.push_back(ch);
-		}
 	});
 	if (!valid) {
 		return nullptr;
 	}
-	switch (shape) {
-	case LikePatternShape::CONSTANT:
-		return BoundComparisonExpression::Create(
-		    is_not_like ? ExpressionType::COMPARE_NOTEQUAL : ExpressionType::COMPARE_EQUAL, std::move(children[0]),
-		    CreateLikeConstant(std::move(literal), pattern_type));
-	case LikePatternShape::LEADING_PERCENT:
-	case LikePatternShape::PREFIX:
-		return BindLikeTargetFunction(GetContext(), PrefixFun::Name, std::move(children[0]), std::move(literal),
-		                              pattern_type, is_not_like);
-	case LikePatternShape::SUFFIX:
-		return BindLikeTargetFunction(GetContext(), SuffixFun::Name, std::move(children[0]), std::move(literal),
-		                              pattern_type, is_not_like);
-	case LikePatternShape::CONTAINS:
-		return BindLikeTargetFunction(GetContext(), ContainsFun::Name, std::move(children[0]), std::move(literal),
-		                              pattern_type, is_not_like);
-	case LikePatternShape::GENERAL:
+
+	auto pattern_type = pattern_expr.GetReturnType();
+	auto &children = root.GetChildrenMutable();
+
+	if (is_ilike || shape == LikePatternShape::GENERAL) {
 		if (has_escaped_wildcard) {
 			return nullptr;
 		}
-		return BindLikeTargetFunction(GetContext(), is_not_like ? NotLikeFun::Name : LikeFun::Name,
-		                              std::move(children[0]), std::move(unescaped), pattern_type, false, true);
+		const char *target = is_ilike ? (is_not_like ? NotILikeFun::Name : ILikeFun::Name)
+		                              : (is_not_like ? NotLikeFun::Name : LikeFun::Name);
+		return BindLikeTargetFunction(GetContext(), target, std::move(children[0]), std::move(unescaped), pattern_type,
+		                              false, true);
 	}
-	throw InternalException("Unhandled LikePatternShape");
+	if (shape == LikePatternShape::CONSTANT) {
+		return BoundComparisonExpression::Create(
+		    is_not_like ? ExpressionType::COMPARE_NOTEQUAL : ExpressionType::COMPARE_EQUAL, std::move(children[0]),
+		    CreateLikeConstant(std::move(literal), pattern_type));
+	}
+	const char *target = shape == LikePatternShape::SUFFIX     ? SuffixFun::Name
+	                     : shape == LikePatternShape::CONTAINS ? ContainsFun::Name
+	                                                           : PrefixFun::Name;
+	return BindLikeTargetFunction(GetContext(), target, std::move(children[0]), std::move(literal), pattern_type,
+	                              is_not_like);
 }
 
 } // namespace duckdb

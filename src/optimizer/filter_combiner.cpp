@@ -818,8 +818,7 @@ FilterPushdownResult FilterCombiner::TryPushdownLikeFilter(TableFilterSet &table
 	auto &constant_value_expr = func.GetChildren()[1]->Cast<BoundConstantExpression>();
 	auto proj_index = column_ref.Binding().column_index;
 
-	if (column_ref.GetReturnType().id() != LogicalTypeId::VARCHAR || constant_value_expr.GetValue().IsNull() ||
-	    constant_value_expr.GetValue().type().id() != LogicalTypeId::VARCHAR) {
+	if (constant_value_expr.GetValue().IsNull()) {
 		return FilterPushdownResult::NO_PUSHDOWN;
 	}
 
@@ -828,8 +827,7 @@ FilterPushdownResult FilterCombiner::TryPushdownLikeFilter(TableFilterSet &table
 	bool equality = false;
 	if (is_escape) {
 		auto &escape_value_expr = func.GetChildren()[2]->Cast<BoundConstantExpression>();
-		if (escape_value_expr.GetValue().IsNull() ||
-		    escape_value_expr.GetValue().type().id() != LogicalTypeId::VARCHAR) {
+		if (escape_value_expr.GetValue().IsNull()) {
 			return FilterPushdownResult::NO_PUSHDOWN;
 		}
 		if (!TryExtractLikePrefix(like_string, StringValue::Get(escape_value_expr.GetValue()), case_insensitive, prefix,
