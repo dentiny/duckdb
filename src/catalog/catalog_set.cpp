@@ -87,11 +87,18 @@ optional_ptr<CatalogEntry> CatalogEntryMap::GetEntry(const Identifier &name) {
 	return entry->second.get();
 }
 
-CatalogSet::CatalogSet(Catalog &catalog_p, unique_ptr<DefaultGenerator> defaults)
-    : catalog(catalog_p.Cast<DuckCatalog>()), defaults(std::move(defaults)) {
+CatalogSet::CatalogSet(Catalog &catalog_p, unique_ptr<DefaultGenerator> defaults_p)
+    : catalog(catalog_p.Cast<DuckCatalog>()), defaults(std::move(defaults_p)), is_empty(!defaults) {
 	D_ASSERT(catalog_p.IsDuckCatalog());
 }
 CatalogSet::~CatalogSet() {
+}
+
+void CatalogSet::UpdateEmptyState() {
+	bool empty = map.Entries().empty() && !defaults;
+	if (is_empty.load(std::memory_order_relaxed) != empty) {
+		is_empty.store(empty, std::memory_order_release);
+	}
 }
 
 bool CatalogSet::StartChain(CatalogTransaction transaction, const Identifier &name, unique_lock<mutex> &read_lock) {
@@ -111,6 +118,7 @@ bool CatalogSet::StartChain(CatalogTransaction transaction, const Identifier &na
 	dummy_node->set = this;
 
 	map.AddEntry(std::move(dummy_node));
+	UpdateEmptyState();
 	return true;
 }
 
@@ -170,6 +178,7 @@ optional_ptr<CatalogEntry> CatalogSet::CreateCommittedEntry(unique_ptr<CatalogEn
 	// Give the entry commit id 0, so it is visible to all transactions
 	entry->timestamp = 0;
 	map.AddEntry(std::move(entry));
+	UpdateEmptyState();
 
 	return catalog_entry;
 }
@@ -534,6 +543,7 @@ void CatalogSet::CleanupEntry(CatalogEntry &catalog_entry) {
 		D_ASSERT(map.GetEntry(parent.name).get() == &parent);
 		map.DropEntry(parent);
 	}
+	UpdateEmptyState();
 }
 
 bool CatalogSet::CreatedByOtherActiveTransaction(CatalogTransaction transaction, transaction_t timestamp) {
@@ -576,6 +586,9 @@ CatalogEntry &CatalogSet::GetEntryForTransaction(CatalogTransaction transaction,
 }
 
 SimilarCatalogEntry CatalogSet::SimilarEntry(CatalogTransaction transaction, const Identifier &name) {
+	if (IsEmpty()) {
+		return SimilarCatalogEntry();
+	}
 	unique_lock<mutex> lock(catalog_lock);
 
 	// Score the names of default entries that have not been created yet without creating them: creating a default
@@ -641,6 +654,9 @@ optional_ptr<CatalogEntry> CatalogSet::CreateDefaultEntry(CatalogTransaction tra
 }
 
 CatalogSet::EntryLookup CatalogSet::GetEntryDetailed(CatalogTransaction transaction, const Identifier &name) {
+	if (IsEmpty()) {
+		return EntryLookup {nullptr, EntryLookup::FailureReason::NOT_PRESENT};
+	}
 	unique_lock<mutex> read_lock(catalog_lock);
 	auto entry_value = map.GetEntry(name);
 	if (entry_value) {
@@ -701,6 +717,7 @@ void CatalogSet::Undo(CatalogEntry &entry) {
 		// This was the root of the entry chain
 		map.DropEntry(entry);
 	}
+	UpdateEmptyState();
 }
 
 void CatalogSet::CreateDefaultEntries(CatalogTransaction transaction, unique_lock<mutex> &read_lock) {
@@ -733,6 +750,9 @@ void CatalogSet::CreateDefaultEntries(CatalogTransaction transaction, unique_loc
 }
 
 void CatalogSet::Scan(CatalogTransaction transaction, const std::function<void(CatalogEntry &)> &callback) {
+	if (IsEmpty()) {
+		return;
+	}
 	// Lock the catalog set.
 	unique_lock<mutex> lock(catalog_lock);
 	CreateDefaultEntries(transaction, lock);
@@ -747,6 +767,9 @@ void CatalogSet::Scan(CatalogTransaction transaction, const std::function<void(C
 }
 
 void CatalogSet::ScanWithReturn(CatalogTransaction transaction, const std::function<bool(CatalogEntry &)> &callback) {
+	if (IsEmpty()) {
+		return;
+	}
 	// Lock the catalog set.
 	unique_lock<mutex> lock(catalog_lock);
 	CreateDefaultEntries(transaction, lock);
@@ -763,6 +786,9 @@ void CatalogSet::ScanWithReturn(CatalogTransaction transaction, const std::funct
 }
 
 optional_ptr<CatalogEntry> CatalogSet::GetHeadEntry(const Identifier &name) {
+	if (IsEmpty()) {
+		return nullptr;
+	}
 	lock_guard<mutex> lock(catalog_lock);
 	return map.GetEntry(name);
 }
@@ -770,6 +796,9 @@ optional_ptr<CatalogEntry> CatalogSet::GetHeadEntry(const Identifier &name) {
 void CatalogSet::ScanWithConflictDetection(CatalogTransaction transaction,
                                            const std::function<void(CatalogEntry &)> &scan_callback,
                                            const std::function<void(CatalogEntry &)> &conflict_callback) {
+	if (IsEmpty()) {
+		return;
+	}
 	unique_lock<mutex> lock(catalog_lock);
 	CreateDefaultEntries(transaction, lock);
 
@@ -795,6 +824,9 @@ void CatalogSet::ScanWithReturn(ClientContext &context, const std::function<bool
 
 void CatalogSet::ScanWithPrefix(CatalogTransaction transaction, const std::function<void(CatalogEntry &)> &callback,
                                 const Identifier &prefix) {
+	if (IsEmpty()) {
+		return;
+	}
 	// lock the catalog set
 	unique_lock<mutex> lock(catalog_lock);
 	CreateDefaultEntries(transaction, lock);
@@ -812,6 +844,9 @@ void CatalogSet::ScanWithPrefix(CatalogTransaction transaction, const std::funct
 }
 
 void CatalogSet::Scan(VisibilityBound bound, const std::function<void(CatalogEntry &)> &callback) {
+	if (IsEmpty()) {
+		return;
+	}
 	// lock the catalog set
 	lock_guard<mutex> lock(catalog_lock);
 	CatalogTransaction transaction(catalog.GetDatabase(), MAX_TRANSACTION_ID, bound);
@@ -842,10 +877,17 @@ void CatalogSet::SetDefaultGenerator(unique_ptr<DefaultGenerator> defaults_p) {
 		}
 	}
 	defaults = std::move(defaults_p);
+	UpdateEmptyState();
 }
 
 void CatalogSet::Verify(Catalog &catalog_p) {
 	D_ASSERT(&catalog_p == &catalog);
+#ifdef DEBUG
+	{
+		lock_guard<mutex> lock(catalog_lock);
+		D_ASSERT(is_empty.load(std::memory_order_relaxed) == (map.Entries().empty() && !defaults));
+	}
+#endif
 	vector<reference<CatalogEntry>> entries;
 	Scan(VisibilityBound::AllCommitted(), [&](CatalogEntry &entry) { entries.push_back(entry); });
 	for (auto &entry : entries) {

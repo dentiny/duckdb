@@ -10,6 +10,7 @@
 
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/catalog/default/default_generator.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/pair.hpp"
@@ -173,6 +174,13 @@ private:
 	bool RenameEntryInternal(CatalogTransaction transaction, CatalogEntry &old, const Identifier &new_name,
 	                         AlterInfo &alter_info, unique_lock<mutex> &read_lock);
 
+	//! Fast lock-free check: true only when the map is empty and no default generator is installed
+	bool IsEmpty() const {
+		return is_empty.load(std::memory_order_acquire);
+	}
+	//! Update is_empty to match (map.Entries().empty() && !defaults); caller must hold catalog_lock
+	void UpdateEmptyState();
+
 private:
 	DuckCatalog &catalog;
 	//! The catalog lock is used to make changes to the data
@@ -180,5 +188,7 @@ private:
 	CatalogEntryMap map;
 	//! The generator used to generate default internal entries
 	unique_ptr<DefaultGenerator> defaults;
+	//! True only when map is empty and defaults is null (updated under catalog_lock)
+	atomic<bool> is_empty;
 };
 } // namespace duckdb
