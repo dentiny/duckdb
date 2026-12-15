@@ -44,6 +44,7 @@ vector<unique_ptr<Rule>> ExpressionRewriter::CreateDefaultRules(ExpressionRewrit
 	rules.push_back(make_uniq<MoveUnaryMinusRule>(rewriter));
 	rules.push_back(make_uniq<MonotonePreimageRule>(rewriter));
 	rules.push_back(make_uniq<LikeOptimizationRule>(rewriter));
+	rules.push_back(make_uniq<LikeEscapeOptimizationRule>(rewriter));
 	rules.push_back(make_uniq<StringPrefixRule>(rewriter));
 	rules.push_back(make_uniq<InstrPrefixRule>(rewriter));
 	rules.push_back(make_uniq<OrderedAggregateOptimizer>(rewriter));
