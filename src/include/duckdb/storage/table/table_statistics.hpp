@@ -21,10 +21,18 @@ class Deserializer;
 
 class TableStatisticsLock {
 public:
-	explicit TableStatisticsLock(mutex &l) : guard(l) {
+	explicit TableStatisticsLock(annotated_shared_mutex &l) : guard(l) {
 	}
 
-	lock_guard<mutex> guard;
+	annotated_lock_guard<annotated_shared_mutex> guard;
+};
+
+class TableStatisticsSharedLock {
+public:
+	explicit TableStatisticsSharedLock(annotated_shared_mutex &l) : guard(l) {
+	}
+
+	annotated_shared_lock<annotated_shared_mutex> guard;
 };
 
 class TableStatistics {
@@ -43,12 +51,14 @@ public:
 	void MergeStats(TableStatisticsLock &lock, idx_t i, BaseStatistics &stats,
 	                StatsMergeType merge_type = StatsMergeType::MERGE_STATS);
 
-	void CopyStats(TableStatistics &other);
-	void CopyStats(TableStatisticsLock &lock, TableStatistics &other);
-	unique_ptr<BaseStatistics> CopyStats(const StorageIndex &i);
+	void CopyStats(TableStatistics &other) const;
+	void CopyStats(TableStatisticsLock &lock, TableStatistics &other) const;
+	void CopyStats(TableStatisticsSharedLock &lock, TableStatistics &other) const;
+	unique_ptr<BaseStatistics> CopyStats(const StorageIndex &i) const;
 	//! Get a reference to the stats - this requires us to hold the lock.
 	//! The reference can only be safely accessed while the lock is held
 	ColumnStatistics &GetStats(TableStatisticsLock &lock, idx_t i);
+	const ColumnStatistics &GetStats(TableStatisticsSharedLock &lock, idx_t i) const;
 	//! Get a reference to the table sample - this requires us to hold the lock.
 	// BlockingSample &GetTableSampleRef(TableStatisticsLock &lock);
 	//! Take ownership of the sample, needed for merging. Requires the lock
@@ -61,13 +71,17 @@ public:
 	bool Empty() const;
 
 	unique_ptr<TableStatisticsLock> GetLock();
+	unique_ptr<TableStatisticsSharedLock> GetSharedLock() const;
 
 	void Serialize(Serializer &serializer) const;
 	void Deserialize(Deserializer &deserializer, ColumnList &columns);
 
 private:
+	void CopyStatsInternal(TableStatistics &other) const;
+
+private:
 	//! The statistics lock
-	shared_ptr<mutex> stats_lock;
+	shared_ptr<annotated_shared_mutex> stats_lock;
 	//! Column statistics
 	vector<shared_ptr<ColumnStatistics>> column_stats;
 	//! The table sample
