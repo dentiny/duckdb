@@ -149,6 +149,8 @@ public:
 	                                                    const bool unsafe = false);
 	//! Get the first child node >= byte, if it exists, and update byte.
 	OptionalNodePtr GetNextChildNode(const ART &art, uint8_t &byte) const;
+	//! Get the last child node <= byte, if it exists, and update byte.
+	OptionalNodePtr GetPrevChildNode(const ART &art, uint8_t &byte) const;
 	//! Returns true, if the byte exists, else false.
 	bool HasByte(const ART &art, const uint8_t byte) const;
 	//! Copies the bytes of the nested leaf into bytes in ascending order, and returns their count.

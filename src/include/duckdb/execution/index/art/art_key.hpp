@@ -53,6 +53,13 @@ public:
 		return ARTKey(new_data, len);
 	}
 
+	static ARTKey CreateARTKeyFromValue(ArenaAllocator &allocator, const Value &value, StorageVersion storage_version);
+
+	//! Lexicographical comparison between two keys. Returns <0, 0, or >0.
+	static int Compare(const ARTKey &lhs, const ARTKey &rhs);
+	//! Compares key against prefix. Returns 0 when key starts with all bytes of prefix.
+	static int ComparePrefix(const ARTKey &key, const ARTKey &prefix);
+
 public:
 	data_t &operator[](idx_t i) {
 		return data[i];

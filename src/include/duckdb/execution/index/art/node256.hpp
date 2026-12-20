@@ -86,6 +86,18 @@ public:
 		return OptionalNodePtr();
 	}
 
+	//! Get the last child node <= byte, if it exists, and update byte.
+	static OptionalNodePtr GetPrevChildNode(const Node256 &n, uint8_t &byte) {
+		for (idx_t i = static_cast<idx_t>(byte) + 1; i > 0; i--) {
+			const auto idx = i - 1;
+			if (n.children[idx].HasMetadata()) {
+				byte = UnsafeNumericCast<uint8_t>(idx);
+				return n.children[idx];
+			}
+		}
+		return OptionalNodePtr();
+	}
+
 	template <class NODE>
 	static unsafe_optional_ptr<NodePtr> GetChild(NODE &n, const uint8_t byte, const bool unsafe = false) {
 		if (unsafe) {

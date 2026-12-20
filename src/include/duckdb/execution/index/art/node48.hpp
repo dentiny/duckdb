@@ -102,6 +102,22 @@ public:
 		return OptionalNodePtr();
 	}
 
+	//! Get the last child node <= byte, if it exists, and update byte.
+	static OptionalNodePtr GetPrevChildNode(const Node48 &n, uint8_t &byte) {
+		for (idx_t i = static_cast<idx_t>(byte) + 1; i > 0; i--) {
+			const auto idx = i - 1;
+			if (n.child_index[idx] != EMPTY_MARKER) {
+				if (!n.children[n.child_index[idx]].HasMetadata()) {
+					throw InternalException("empty child for byte %d in Node48::GetPrevChildNode",
+					                        UnsafeNumericCast<uint8_t>(idx));
+				}
+				byte = UnsafeNumericCast<uint8_t>(idx);
+				return n.children[n.child_index[idx]];
+			}
+		}
+		return OptionalNodePtr();
+	}
+
 	template <class NODE>
 	static unsafe_optional_ptr<NodePtr> GetChild(NODE &n, const uint8_t byte, const bool unsafe = false) {
 		if (n.child_index[byte] != Node48::EMPTY_MARKER) {

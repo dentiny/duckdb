@@ -1,0 +1,459 @@
+# name: test/sql/index/art/scan/test_art_ordered_index_scan.test
+# description: Test ordered ART streaming index scan and ORDER BY / Top-N elimination
+# group: [scan]
+
+# 1. TPC-C style compound PRIMARY KEY: prefix equality + suffix ORDER BY ASC/DESC LIMIT 1
+statement ok
+CREATE TABLE new_order (
+    no_w_id INT NOT NULL,
+    no_d_id INT NOT NULL,
+    no_o_id INT NOT NULL,
+    payload VARCHAR,
+    PRIMARY KEY (no_w_id, no_d_id, no_o_id)
+);
+
+statement ok
+INSERT INTO new_order
+SELECT 1, 2, i, 'row_' || i::VARCHAR FROM range(100, 1000) t(i);
+
+statement ok
+INSERT INTO new_order
+SELECT 1, 3, i, 'other_' || i::VARCHAR FROM range(1, 50) t(i);
+
+# del_no_sel: ASC LIMIT 1 eliminates TOP_N and early-stops
+query II
+EXPLAIN ANALYZE SELECT no_o_id, payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 1;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: ASC.*
+
+query II
+EXPLAIN ANALYZE SELECT no_o_id, payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 1;
+----
+analyzed_plan	<!REGEX>:.*(TOP_N|ORDER_BY|SEMI).*
+
+query IT
+SELECT no_o_id, payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 1;
+----
+100	row_100
+
+# os_last_ord: DESC LIMIT 1 eliminates TOP_N and early-stops via reverse ART iteration
+query II
+EXPLAIN ANALYZE SELECT no_o_id, payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 1;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: DESC.*
+
+query II
+EXPLAIN ANALYZE SELECT no_o_id, payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 1;
+----
+analyzed_plan	<!REGEX>:.*(TOP_N|ORDER_BY|SEMI).*
+
+query IT
+SELECT no_o_id, payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 1;
+----
+999	row_999
+
+# LIMIT + OFFSET without LateMaterialization semi-join
+query II
+EXPLAIN ANALYZE SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 3 OFFSET 5;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: ASC.*
+
+query II
+EXPLAIN ANALYZE SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 3 OFFSET 5;
+----
+analyzed_plan	<!REGEX>:.*(TOP_N|ORDER_BY|SEMI).*
+
+query I
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id ASC LIMIT 3 OFFSET 5;
+----
+105
+106
+107
+
+query I
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 3 OFFSET 2;
+----
+997
+996
+995
+
+# LIMIT 0
+query I
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 0;
+----
+
+# Residual filter on non-indexed column: early-stop must skip non-matching rows until LIMIT is met
+query IT
+SELECT no_o_id, payload FROM new_order
+WHERE no_w_id = 1 AND no_d_id = 2 AND no_o_id % 10 = 7
+ORDER BY no_o_id ASC LIMIT 2;
+----
+107	row_107
+117	row_117
+
+query IT
+SELECT no_o_id, payload FROM new_order
+WHERE no_w_id = 1 AND no_d_id = 2 AND no_o_id % 10 = 7
+ORDER BY no_o_id DESC LIMIT 2;
+----
+997	row_997
+987	row_987
+
+# Order column pruned from SELECT output (only payload projected)
+query T
+SELECT payload FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 2;
+----
+row_999
+row_998
+
+# 2. Unbounded ORDER BY on narrow prefix (TPC-C pay_cust_last / os_cust_last) with non-unique duplicate keys
+statement ok
+CREATE TABLE customer (
+    c_w_id INT NOT NULL,
+    c_d_id INT NOT NULL,
+    c_last VARCHAR NOT NULL,
+    c_first VARCHAR NOT NULL,
+    c_id INT NOT NULL
+);
+
+statement ok
+CREATE INDEX idx_customer_name ON customer (c_w_id, c_d_id, c_last, c_first);
+
+statement ok
+INSERT INTO customer VALUES
+    (1, 1, 'BAR', 'Charlie', 3),
+    (1, 1, 'BAR', 'Alice', 1),
+    (1, 1, 'BAR', 'Alice', 2),
+    (1, 1, 'BAR', 'Bob', 4),
+    (1, 1, 'BAR', '', 0),
+    (1, 1, 'BAR', 'A', 5),
+    (1, 1, 'BAR', 'AB', 6),
+    (1, 1, 'BAZ', 'Zed', 9);
+
+query II
+EXPLAIN ANALYZE SELECT c_first, c_id FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_last = 'BAR' ORDER BY c_first ASC;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: ASC.*
+
+query II
+EXPLAIN ANALYZE SELECT c_first, c_id FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_last = 'BAR' ORDER BY c_first ASC;
+----
+analyzed_plan	<!REGEX>:.*ORDER_BY.*
+
+query T
+SELECT c_first FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_last = 'BAR' ORDER BY c_first ASC;
+----
+(empty)
+A
+AB
+Alice
+Alice
+Bob
+Charlie
+
+query TI
+SELECT c_first, c_id FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_last = 'BAR' ORDER BY c_first ASC, c_id ASC;
+----
+(empty)	0
+A	5
+AB	6
+Alice	1
+Alice	2
+Bob	4
+Charlie	3
+
+query T
+SELECT c_first FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_last = 'BAR' ORDER BY c_first DESC;
+----
+Charlie
+Bob
+Alice
+Alice
+AB
+A
+(empty)
+
+# 3. Range bounds + ORDER BY ASC/DESC
+query I
+SELECT no_o_id FROM new_order
+WHERE no_w_id = 1 AND no_d_id = 2 AND no_o_id > 200 AND no_o_id <= 204
+ORDER BY no_o_id DESC;
+----
+204
+203
+202
+201
+
+query I
+SELECT no_o_id FROM new_order
+WHERE no_w_id = 1 AND no_d_id = 2 AND no_o_id BETWEEN 500 AND 502
+ORDER BY no_o_id ASC;
+----
+500
+501
+502
+
+# Flipped comparison + contradictory predicates
+query I
+SELECT no_o_id FROM new_order
+WHERE 1 = no_w_id AND 2 = no_d_id AND 997 < no_o_id
+ORDER BY no_o_id ASC;
+----
+998
+999
+
+query I
+SELECT no_o_id FROM new_order
+WHERE no_w_id = 1 AND no_w_id = 2 AND no_d_id = 2
+ORDER BY no_o_id ASC LIMIT 1;
+----
+
+# 4. Multi-column ORDER BY (same direction optimized; mixed direction keeps TOP_N)
+statement ok
+CREATE TABLE multi_ord (
+    a INT NOT NULL,
+    b INT NOT NULL,
+    c INT NOT NULL
+);
+
+statement ok
+CREATE INDEX idx_multi_ord ON multi_ord (a, b, c);
+
+statement ok
+INSERT INTO multi_ord VALUES
+    (1, 2, 10), (1, 1, 20), (1, 1, 5), (1, 2, 1), (2, 0, 0);
+
+query II
+EXPLAIN ANALYZE SELECT b, c FROM multi_ord WHERE a = 1 ORDER BY b DESC, c DESC LIMIT 3;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: DESC.*
+
+query II
+EXPLAIN ANALYZE SELECT b, c FROM multi_ord WHERE a = 1 ORDER BY b DESC, c DESC LIMIT 3;
+----
+analyzed_plan	<!REGEX>:.*(TOP_N|ORDER_BY).*
+
+query II
+SELECT b, c FROM multi_ord WHERE a = 1 ORDER BY b DESC, c DESC LIMIT 3;
+----
+2	10
+2	1
+1	20
+
+query II
+EXPLAIN SELECT b, c FROM multi_ord WHERE a = 1 ORDER BY b ASC, c DESC LIMIT 3;
+----
+physical_plan	<REGEX>:.*TOP_N.*
+
+query II
+SELECT b, c FROM multi_ord WHERE a = 1 ORDER BY b ASC, c DESC LIMIT 3;
+----
+1	20
+1	5
+2	10
+
+# 5. Boundary types: signed integers (min/max/negative), floats (-0.0, NaN, +/-inf), VARCHAR prefixes
+statement ok
+CREATE TABLE int_edges (k BIGINT NOT NULL);
+
+statement ok
+CREATE INDEX idx_int_edges ON int_edges (k);
+
+statement ok
+INSERT INTO int_edges VALUES
+    (-9223372036854775808), (-1), (0), (1), (9223372036854775807);
+
+query I
+SELECT k FROM int_edges ORDER BY k ASC LIMIT 3;
+----
+-9223372036854775808
+-1
+0
+
+query I
+SELECT k FROM int_edges ORDER BY k DESC LIMIT 3;
+----
+9223372036854775807
+1
+0
+
+statement ok
+CREATE TABLE float_edges (f DOUBLE NOT NULL);
+
+statement ok
+CREATE INDEX idx_float_edges ON float_edges (f);
+
+statement ok
+INSERT INTO float_edges VALUES
+    ('nan'::DOUBLE), ('inf'::DOUBLE), ('-inf'::DOUBLE), (-1.5), (0.0), (1.5);
+
+query R
+SELECT f FROM float_edges ORDER BY f ASC LIMIT 6;
+----
+-inf
+-1.5
+0.0
+1.5
+inf
+nan
+
+query R
+SELECT f FROM float_edges WHERE f >= -0.0 ORDER BY f ASC LIMIT 2;
+----
+0.0
+1.5
+
+query R
+SELECT f FROM float_edges ORDER BY f DESC LIMIT 3;
+----
+nan
+inf
+1.5
+
+# 6. Non-order-preserving types & collations & nullable columns must NOT eliminate ORDER_BY / TOP_N
+statement ok
+CREATE TABLE nocase_tbl (s VARCHAR COLLATE NOCASE NOT NULL);
+
+statement ok
+CREATE INDEX idx_nocase ON nocase_tbl (s);
+
+statement ok
+INSERT INTO nocase_tbl VALUES ('b'), ('A'), ('c');
+
+query II
+EXPLAIN SELECT s FROM nocase_tbl ORDER BY s ASC LIMIT 2;
+----
+physical_plan	<REGEX>:.*TOP_N.*
+
+query T
+SELECT s FROM nocase_tbl ORDER BY s ASC LIMIT 2;
+----
+A
+b
+
+statement ok
+CREATE TABLE nullable_tbl (k INT, v INT);
+
+statement ok
+CREATE INDEX idx_nullable ON nullable_tbl (k);
+
+statement ok
+INSERT INTO nullable_tbl VALUES (NULL, 0), (10, 1), (5, 2), (20, 3);
+
+# Nullable column without IS NOT NULL must keep TOP_N so NULLS FIRST/LAST is exact
+query II
+EXPLAIN SELECT k FROM nullable_tbl ORDER BY k ASC NULLS FIRST LIMIT 2;
+----
+physical_plan	<REGEX>:.*TOP_N.*
+
+query I
+SELECT k FROM nullable_tbl ORDER BY k ASC NULLS FIRST LIMIT 2;
+----
+NULL
+5
+
+query I
+SELECT k FROM nullable_tbl ORDER BY k ASC NULLS LAST LIMIT 2;
+----
+5
+10
+
+# Adding IS NOT NULL allows ordered index scan on nullable column
+query II
+EXPLAIN ANALYZE SELECT k FROM nullable_tbl WHERE k IS NOT NULL ORDER BY k DESC LIMIT 2;
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: DESC.*
+
+query II
+EXPLAIN ANALYZE SELECT k FROM nullable_tbl WHERE k IS NOT NULL ORDER BY k DESC LIMIT 2;
+----
+analyzed_plan	<!REGEX>:.*(TOP_N|ORDER_BY).*
+
+query I
+SELECT k FROM nullable_tbl WHERE k IS NOT NULL ORDER BY k DESC LIMIT 2;
+----
+20
+10
+
+statement ok
+CREATE TABLE timetz_tbl (t TIMETZ NOT NULL);
+
+statement ok
+CREATE INDEX idx_timetz ON timetz_tbl (t);
+
+statement ok
+INSERT INTO timetz_tbl VALUES ('10:00:00+02'), ('09:00:00+00'), ('08:00:00-02');
+
+query II
+EXPLAIN SELECT t FROM timetz_tbl ORDER BY t ASC LIMIT 2;
+----
+physical_plan	<REGEX>:.*TOP_N.*
+
+query T
+SELECT t FROM timetz_tbl ORDER BY t ASC LIMIT 2;
+----
+10:00:00+02
+09:00:00+00
+
+# 7. Prepared statements (including NULL parameter and DROP INDEX fallback)
+statement ok
+PREPARE p_del_no AS
+    SELECT no_o_id FROM new_order WHERE no_w_id = $1 AND no_d_id = $2 ORDER BY no_o_id ASC LIMIT 1;
+
+query II
+EXPLAIN ANALYZE EXECUTE p_del_no(1, 2);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*Order: ASC.*
+
+query II
+EXPLAIN ANALYZE EXECUTE p_del_no(1, 2);
+----
+analyzed_plan	<!REGEX>:.*(TOP_N|ORDER_BY).*
+
+query I
+EXECUTE p_del_no(1, 2);
+----
+100
+
+query I
+EXECUTE p_del_no(1, 3);
+----
+1
+
+query I
+EXECUTE p_del_no(1, NULL);
+----
+
+statement ok
+PREPARE p_multi AS
+    SELECT b, c FROM multi_ord WHERE a = $1 ORDER BY b DESC, c DESC LIMIT 2;
+
+query II
+EXECUTE p_multi(1);
+----
+2	10
+2	1
+
+# Drop index after PREPARE: runtime fallback must still return exact sorted rows
+statement ok
+DROP INDEX idx_multi_ord;
+
+query II
+EXECUTE p_multi(1);
+----
+2	10
+2	1
+
+# 8. Preserves exact order even when preserve_insertion_order = false
+statement ok
+SET preserve_insertion_order = false;
+
+query I
+SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 2 ORDER BY no_o_id DESC LIMIT 3 OFFSET 1;
+----
+998
+997
+996
+
+statement ok
+RESET preserve_insertion_order;

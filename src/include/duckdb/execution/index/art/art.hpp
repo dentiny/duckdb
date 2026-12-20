@@ -100,6 +100,8 @@ public:
 public:
 	//! Declares the filters an ART can scan for.
 	static void AddFilterStrategies(IndexType &index_type);
+	//! Returns true if ART key byte order strictly matches SQL ORDER BY for this type.
+	static bool IsOrderPreservingType(const LogicalType &type);
 	//! Try to initialize a scan on the ART for scan keys of its filter strategies, or return nullptr.
 	//! The scan can return a superset of the rows matching the scan keys.
 	unique_ptr<ARTScanData> TryInitializeScan(const vector<IndexScanKey> &scan_keys) const;

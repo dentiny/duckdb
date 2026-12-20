@@ -2,8 +2,10 @@
 
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/function/scalar/comparison_functions.hpp"
 #include "duckdb/function/scalar/list_functions.hpp"
@@ -15,6 +17,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -633,6 +636,270 @@ bool IndexScan::TryScan(const IndexScanTableInput &input, const IndexType &index
 	}
 	SortAndDeduplicate(row_ids);
 	return true;
+}
+
+bool IndexScan::TryGetOrderPreservingARTKeys(const BoundIndex &index, const ColumnList &columns,
+                                             vector<LogicalIndex> &key_logical_ids,
+                                             vector<PhysicalIndex> &key_physical_ids) {
+	key_logical_ids.clear();
+	key_physical_ids.clear();
+	if (index.GetIndexType() != ART::TYPE_NAME || index.unbound_expressions.empty()) {
+		return false;
+	}
+	const auto &col_ids = index.GetColumnIds();
+	key_logical_ids.reserve(index.unbound_expressions.size());
+	key_physical_ids.reserve(index.unbound_expressions.size());
+	for (const auto &expr : index.unbound_expressions) {
+		if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		const auto ordinal = expr->Cast<BoundColumnRefExpression>().Binding().column_index.GetIndex();
+		if (ordinal >= col_ids.size()) {
+			return false;
+		}
+		const auto phys = PhysicalIndex(col_ids[ordinal]);
+		const auto &col_def = columns.GetColumn(phys);
+		if (col_def.Type() != expr->GetReturnType() || !ART::IsOrderPreservingType(expr->GetReturnType())) {
+			return false;
+		}
+		key_logical_ids.push_back(col_def.Logical());
+		key_physical_ids.push_back(phys);
+	}
+	return true;
+}
+
+namespace {
+
+ExpressionType FlipOrderedComparison(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return ExpressionType::COMPARE_EQUAL;
+	case ExpressionType::COMPARE_LESSTHAN:
+		return ExpressionType::COMPARE_GREATERTHAN;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return ExpressionType::COMPARE_LESSTHAN;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	default:
+		return ExpressionType::INVALID;
+	}
+}
+
+bool IsOrderedComparison(ExpressionType type) {
+	return FlipOrderedComparison(type) != ExpressionType::INVALID;
+}
+
+bool TryExtractBoundOperand(ClientContext &context, const Expression &expr, const LogicalType &expected_type,
+                            bool resolve_parameters, Value &out_value, bool &is_param) {
+	is_param = false;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		out_value = expr.Cast<BoundConstantExpression>().GetValue();
+		return out_value.type() == expected_type;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_PARAMETER) {
+		if (expr.GetReturnType() != expected_type) {
+			return false;
+		}
+		if (!resolve_parameters) {
+			is_param = true;
+			return true;
+		}
+		const auto &param = expr.Cast<BoundParameterExpression>();
+		if (!param.ParameterData()) {
+			return false;
+		}
+		out_value = param.ParameterData()->GetValue();
+		return out_value.type() == expected_type;
+	}
+	if (expr.IsFoldable() ||
+	    (resolve_parameters && expr.IsScalar() && !expr.HasSideEffects() && !expr.IsVolatile())) {
+		if (ExpressionExecutor::TryEvaluateScalar(context, expr, out_value) && out_value.type() == expected_type) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void ApplyOrderedComparison(OrderedKeyPredicate &pred, ExpressionType cmp, const Value &val, bool is_param) {
+	if (!is_param && val.IsNull()) {
+		pred.contradiction = true;
+		return;
+	}
+	switch (cmp) {
+	case ExpressionType::COMPARE_EQUAL:
+		if (is_param) {
+			if (!pred.has_equality) {
+				pred.has_equality = true;
+				pred.equality_is_param = true;
+			}
+		} else {
+			if (pred.has_equality && !pred.equality_is_param &&
+			    !ValueOperations::DistinctEquals(pred.equality_value, val)) {
+				pred.contradiction = true;
+			}
+			pred.has_equality = true;
+			pred.equality_is_param = false;
+			pred.equality_value = val;
+		}
+		break;
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+		const bool inc = cmp == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		if (is_param) {
+			if (!pred.has_lower) {
+				pred.has_lower = true;
+				pred.lower_is_param = true;
+				pred.lower_inclusive = inc;
+			}
+		} else if (!pred.has_lower || pred.lower_is_param ||
+		           ValueOperations::DistinctGreaterThan(val, pred.lower_value)) {
+			pred.has_lower = true;
+			pred.lower_is_param = false;
+			pred.lower_value = val;
+			pred.lower_inclusive = inc;
+		} else if (ValueOperations::DistinctEquals(val, pred.lower_value)) {
+			pred.lower_inclusive = pred.lower_inclusive && inc;
+		}
+		break;
+	}
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO: {
+		const bool inc = cmp == ExpressionType::COMPARE_LESSTHANOREQUALTO;
+		if (is_param) {
+			if (!pred.has_upper) {
+				pred.has_upper = true;
+				pred.upper_is_param = true;
+				pred.upper_inclusive = inc;
+			}
+		} else if (!pred.has_upper || pred.upper_is_param || ValueOperations::DistinctLessThan(val, pred.upper_value)) {
+			pred.has_upper = true;
+			pred.upper_is_param = false;
+			pred.upper_value = val;
+			pred.upper_inclusive = inc;
+		} else if (ValueOperations::DistinctEquals(val, pred.upper_value)) {
+			pred.upper_inclusive = pred.upper_inclusive && inc;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+} // namespace
+
+vector<OrderedKeyPredicate> IndexScan::ExtractOrderedKeyPredicates(ClientContext &context, const ColumnList &columns,
+                                                                   const vector<ColumnIndex> &scan_columns,
+                                                                   optional_ptr<const TableFilterSet> filters,
+                                                                   const vector<LogicalIndex> &key_logical_ids,
+                                                                   bool resolve_parameters) {
+	vector<OrderedKeyPredicate> result(key_logical_ids.size());
+	if (!filters || !filters->HasFilters()) {
+		return result;
+	}
+
+	vector<vector<idx_t>> scan_col_to_keys(scan_columns.size());
+	for (idx_t scan_idx = 0; scan_idx < scan_columns.size(); scan_idx++) {
+		const auto &scan_col = scan_columns[scan_idx];
+		if (scan_col.IsVirtualColumn() || scan_col.HasChildren()) {
+			continue;
+		}
+		const auto logical = scan_col.ToLogical();
+		for (idx_t key_idx = 0; key_idx < key_logical_ids.size(); key_idx++) {
+			if (key_logical_ids[key_idx] == logical) {
+				scan_col_to_keys[scan_idx].push_back(key_idx);
+			}
+		}
+	}
+
+	filters->VisitFilters([&](const TableFilter &table_filter, array_ptr<const ProjectionIndex> filter_cols) {
+		auto &filter = ExpressionFilter::GetExpressionFilter(table_filter, "OrderedIndexScan");
+		vector<IndexScanPredicate> conjuncts;
+		SplitFilter(*filter.expr, false, conjuncts);
+
+		for (const auto &conjunct : conjuncts) {
+			if (conjunct.optional) {
+				continue;
+			}
+			// Check whether this conjunct references exactly one indexed scan column.
+			optional_idx single_scan_col;
+			bool valid_single_col = true;
+			ExpressionIterator::VisitExpression<BoundReferenceExpression>(
+			    *conjunct.expression, [&](const BoundReferenceExpression &ref) {
+				    if (ref.Index() >= filter_cols.size() || !filter_cols[ref.Index()].IsValid()) {
+					    valid_single_col = false;
+					    return;
+				    }
+				    const auto scan_idx = filter_cols[ref.Index()].GetIndex();
+				    if (scan_idx >= scan_col_to_keys.size() || scan_col_to_keys[scan_idx].empty()) {
+					    valid_single_col = false;
+					    return;
+				    }
+				    if (!single_scan_col.IsValid()) {
+					    single_scan_col = scan_idx;
+				    } else if (single_scan_col.GetIndex() != scan_idx) {
+					    valid_single_col = false;
+				    }
+			    });
+			if (!valid_single_col || !single_scan_col.IsValid()) {
+				continue;
+			}
+
+			const auto &matching_keys = scan_col_to_keys[single_scan_col.GetIndex()];
+			if (RejectsNullKeys(context, *conjunct.expression, 1)) {
+				for (const auto key_idx : matching_keys) {
+					result[key_idx].rejects_null = true;
+				}
+			}
+
+			if (conjunct.expression->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				continue;
+			}
+			const auto &call = conjunct.expression->Cast<BoundFunctionExpression>();
+			const auto &children = call.GetChildren();
+			const auto &expected_type = columns.GetColumn(key_logical_ids[matching_keys[0]]).Type();
+
+			auto apply_to_keys = [&](ExpressionType cmp, const Expression &operand) {
+				Value val;
+				bool is_param = false;
+				if (!TryExtractBoundOperand(context, operand, expected_type, resolve_parameters, val, is_param)) {
+					return;
+				}
+				for (const auto key_idx : matching_keys) {
+					ApplyOrderedComparison(result[key_idx], cmp, val, is_param);
+				}
+			};
+
+			if (call.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
+				if (children.size() == 3 && BoundBetweenExpression::HasValidBindData(call) &&
+				    children[0]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+					const auto lower_cmp = BoundBetweenExpression::LowerInclusive(call)
+					                           ? ExpressionType::COMPARE_GREATERTHANOREQUALTO
+					                           : ExpressionType::COMPARE_GREATERTHAN;
+					const auto upper_cmp = BoundBetweenExpression::UpperInclusive(call)
+					                           ? ExpressionType::COMPARE_LESSTHANOREQUALTO
+					                           : ExpressionType::COMPARE_LESSTHAN;
+					apply_to_keys(lower_cmp, *children[1]);
+					apply_to_keys(upper_cmp, *children[2]);
+				}
+				continue;
+			}
+
+			PredicateFunction fn;
+			if (children.size() != 2 || !GetPredicateFunction(call, fn) || !IsOrderedComparison(fn.comparison)) {
+				continue;
+			}
+			if (children[0]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+				apply_to_keys(fn.comparison, *children[1]);
+			} else if (children[1]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+				apply_to_keys(FlipOrderedComparison(fn.comparison), *children[0]);
+			}
+		}
+	});
+
+	return result;
 }
 
 } // namespace duckdb

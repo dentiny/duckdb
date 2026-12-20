@@ -12,11 +12,17 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/common/sorting/sort.hpp"
 #include "duckdb/common/storage_compatibility.hpp"
 #include "duckdb/common/typedefs.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/value_map.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/execution/adaptive_filter.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/art/art_key.hpp"
+#include "duckdb/execution/index/art/iterator.hpp"
 #include "duckdb/execution/index/index_scan.hpp"
 #include "duckdb/execution/index/index_type_set.hpp"
 #include "duckdb/function/function_set.hpp"
@@ -34,18 +40,23 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/scan_read_ahead.hpp"
+#include "duckdb/parallel/thread_context.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/storage_index.hpp"
 #include "duckdb/storage/table_io_manager.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 #include "duckdb/storage/table/data_table_info.hpp"
+#include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -934,12 +945,877 @@ unique_ptr<GlobalTableFunctionState> DuckIndexScanInitGlobal(ClientContext &cont
 	return std::move(g_state);
 }
 
+namespace {
+
+LogicalType GetScanColumnType(const ColumnList &columns, const ColumnIndex &col_idx) {
+	if (col_idx.IsRowIdColumn() || col_idx.IsRowNumberColumn()) {
+		return LogicalType::ROW_TYPE;
+	}
+	if (col_idx.IsEmptyColumn()) {
+		return LogicalType::BOOLEAN;
+	}
+	if (col_idx.HasType()) {
+		return col_idx.GetScanType();
+	}
+	return columns.GetColumn(col_idx.ToLogical()).Type();
+}
+
+bool KeyInBounds(const ARTKey &key, const ARTOrderedScanBounds &bounds) {
+	if (!bounds.lower_bound.Empty()) {
+		const int cmp = ARTKey::ComparePrefix(key, bounds.lower_bound);
+		if (bounds.lower_inclusive ? cmp < 0 : cmp <= 0) {
+			return false;
+		}
+	}
+	if (!bounds.upper_bound.Empty()) {
+		const int cmp = ARTKey::ComparePrefix(key, bounds.upper_bound);
+		if (bounds.upper_inclusive ? cmp > 0 : cmp >= 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool BuildOrderedScanBounds(const ART &art, const vector<OrderedKeyPredicate> &preds,
+                            const OrderedIndexScanOptions &opts, ArenaAllocator &arena, ARTOrderedScanBounds &bounds,
+                            bool &empty_result) {
+	empty_result = false;
+	if (opts.prefix_count >= preds.size()) {
+		return false;
+	}
+	for (const auto &pred : preds) {
+		if (pred.contradiction) {
+			empty_result = true;
+			return true;
+		}
+	}
+
+	ARTKey prefix_key;
+	for (idx_t i = 0; i < opts.prefix_count; i++) {
+		Value eq_val;
+		if (preds[i].has_equality && !preds[i].equality_is_param && !preds[i].equality_value.IsNull()) {
+			eq_val = preds[i].equality_value;
+		} else if (i < opts.prefix_constants.size() && !opts.prefix_constants[i].IsNull()) {
+			// Restore constant prefix equality if StatisticsPropagator pruned it as always-true.
+			eq_val = opts.prefix_constants[i];
+		} else {
+			return false;
+		}
+		if (eq_val.type() != art.logical_types[i]) {
+			return false;
+		}
+		auto col_key = ARTKey::CreateARTKeyFromValue(arena, eq_val, art.storage_version);
+		if (prefix_key.Empty()) {
+			prefix_key = col_key;
+		} else {
+			prefix_key.Concat(arena, col_key);
+		}
+	}
+
+	const auto &order_pred = preds[opts.prefix_count];
+	ARTKey lower_key = prefix_key;
+	bool lower_inc = true;
+	ARTKey upper_key = prefix_key;
+	bool upper_inc = true;
+
+	auto concat_with_prefix = [&](const Value &val) -> ARTKey {
+		auto col_key = ARTKey::CreateARTKeyFromValue(arena, val, art.storage_version);
+		if (prefix_key.Empty()) {
+			return col_key;
+		}
+		ARTKey combined = ARTKey::CreateARTKeyFromBytes(arena, prefix_key.data, prefix_key.len);
+		combined.Concat(arena, col_key);
+		return combined;
+	};
+
+	if (order_pred.has_equality && !order_pred.equality_is_param && !order_pred.equality_value.IsNull()) {
+		auto eq_key = concat_with_prefix(order_pred.equality_value);
+		lower_key = eq_key;
+		lower_inc = true;
+		upper_key = eq_key;
+		upper_inc = true;
+	} else {
+		if (order_pred.has_lower && !order_pred.lower_is_param && !order_pred.lower_value.IsNull()) {
+			lower_key = concat_with_prefix(order_pred.lower_value);
+			lower_inc = order_pred.lower_inclusive;
+		}
+		if (order_pred.has_upper && !order_pred.upper_is_param && !order_pred.upper_value.IsNull()) {
+			upper_key = concat_with_prefix(order_pred.upper_value);
+			upper_inc = order_pred.upper_inclusive;
+		}
+	}
+
+	if (!lower_key.Empty() && !upper_key.Empty()) {
+		const int cmp = ARTKey::ComparePrefix(lower_key, upper_key);
+		if (cmp > 0 || (lower_key.len == upper_key.len && cmp == 0 && (!lower_inc || !upper_inc))) {
+			empty_result = true;
+			return true;
+		}
+	}
+
+	bounds.lower_bound = lower_key;
+	bounds.lower_inclusive = lower_inc;
+	bounds.upper_bound = upper_key;
+	bounds.upper_inclusive = upper_inc;
+	bounds.reverse = opts.direction == OrderType::DESCENDING;
+	return true;
+}
+
+//! Streaming ordered row-ID producer over a main ART, optional delta ARTs, and optional LocalTableStorage.
+class OrderedRowIdStream {
+	static constexpr idx_t MERGE_REFILL_BATCH = 64;
+
+	struct ARTMergeSource {
+		ARTOrderedScanCursor cursor;
+		ArenaAllocator arena;
+		unsafe_vector<ARTKey> keys;
+		unsafe_vector<row_t> row_ids;
+		idx_t pos = 0;
+
+		ARTMergeSource(Allocator &allocator, const ART &art, const ARTOrderedScanBounds &bounds)
+		    : cursor(art, bounds), arena(allocator) {
+		}
+
+		bool EnsureAvailable() {
+			if (pos < row_ids.size()) {
+				return true;
+			}
+			if (cursor.Exhausted()) {
+				return false;
+			}
+			keys.clear();
+			row_ids.clear();
+			pos = 0;
+			arena.Reset();
+			cursor.NextBatchWithKeys(arena, keys, row_ids, MERGE_REFILL_BATCH);
+			return pos < row_ids.size();
+		}
+	};
+
+public:
+	OrderedRowIdStream(ClientContext &context, DuckTransaction &tx, DataTable &storage, const ART &main_art,
+	                   optional_ptr<const ART> deleted_delta, optional_ptr<const ART> added_delta,
+	                   const vector<PhysicalIndex> &key_physical_ids, shared_ptr<LocalTableStorage> local_table,
+	                   const ARTOrderedScanBounds &bounds)
+	    : local_arena(Allocator::Get(context)), reverse(bounds.reverse) {
+		const bool has_local = local_table && local_table->GetCollection().GetTotalRows() > 0;
+		if (!deleted_delta && !added_delta && !has_local) {
+			fast_cursor = make_uniq<ARTOrderedScanCursor>(main_art, bounds);
+			return;
+		}
+
+		auto &allocator = Allocator::Get(context);
+		art_sources.push_back(make_uniq<ARTMergeSource>(allocator, main_art, bounds));
+		if (deleted_delta) {
+			art_sources.push_back(make_uniq<ARTMergeSource>(allocator, *deleted_delta, bounds));
+		}
+		if (added_delta) {
+			art_sources.push_back(make_uniq<ARTMergeSource>(allocator, *added_delta, bounds));
+		}
+		if (has_local) {
+			LoadLocalEntries(context, tx, storage, main_art, key_physical_ids, *local_table, bounds);
+		}
+	}
+
+	bool Exhausted() {
+		if (fast_cursor) {
+			return fast_cursor->Exhausted();
+		}
+		if (local_pos < local_entries.size()) {
+			return false;
+		}
+		for (auto &source : art_sources) {
+			if (source->EnsureAvailable()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//! Appends up to max_count row IDs in key order, stopping before mixing committed and local row IDs
+	//! so that DataTable::Fetch preserves exact input order even when some rows are invisible.
+	void NextBatch(unsafe_vector<row_t> &out, idx_t max_count) {
+		if (max_count == 0) {
+			return;
+		}
+		if (fast_cursor) {
+			fast_cursor->NextBatch(out, max_count);
+			return;
+		}
+
+		const idx_t start_size = out.size();
+		bool batch_is_local = false;
+		while (out.size() - start_size < max_count) {
+			// Pick the best source (smallest key for ASC, largest key for DESC).
+			idx_t best_art = DConstants::INVALID_INDEX;
+			bool best_is_local = false;
+			ARTKey best_key;
+
+			for (idx_t i = 0; i < art_sources.size(); i++) {
+				auto &src = *art_sources[i];
+				if (!src.EnsureAvailable()) {
+					continue;
+				}
+				const auto &candidate = src.keys[src.pos];
+				if (best_art == DConstants::INVALID_INDEX) {
+					best_art = i;
+					best_key = candidate;
+				} else {
+					const int cmp = ARTKey::Compare(candidate, best_key);
+					if (reverse ? (cmp > 0) : (cmp < 0)) {
+						best_art = i;
+						best_key = candidate;
+					}
+				}
+			}
+
+			if (local_pos < local_entries.size()) {
+				const auto &candidate = local_entries[local_pos].first;
+				if (best_art == DConstants::INVALID_INDEX) {
+					best_is_local = true;
+				} else {
+					const int cmp = ARTKey::Compare(candidate, best_key);
+					if (reverse ? (cmp > 0) : (cmp < 0)) {
+						best_is_local = true;
+					}
+				}
+			}
+
+			if (best_art == DConstants::INVALID_INDEX && !best_is_local) {
+				break;
+			}
+
+			const row_t rid = best_is_local ? local_entries[local_pos].second : art_sources[best_art]->row_ids[art_sources[best_art]->pos];
+			const bool rid_is_local = rid >= MAX_ROW_ID;
+			if (out.size() > start_size && rid_is_local != batch_is_local) {
+				break;
+			}
+
+			if (best_is_local) {
+				local_pos++;
+			} else {
+				art_sources[best_art]->pos++;
+			}
+
+			if (seen_row_ids.insert(rid).second) {
+				if (out.size() == start_size) {
+					batch_is_local = rid_is_local;
+				}
+				out.push_back(rid);
+			}
+		}
+	}
+
+private:
+	void LoadLocalEntries(ClientContext &context, DuckTransaction &tx, DataTable &storage, const ART &art,
+	                      const vector<PhysicalIndex> &key_physical_ids, LocalTableStorage &local_table,
+	                      const ARTOrderedScanBounds &bounds) {
+		auto flush_key = local_table.LockShared();
+		auto &collection = local_table.GetCollection();
+		if (collection.GetTotalRows() == 0) {
+			return;
+		}
+		vector<StorageIndex> scan_ids;
+		vector<LogicalType> scan_types;
+		scan_ids.reserve(key_physical_ids.size() + 1);
+		scan_types.reserve(key_physical_ids.size() + 1);
+		const auto &table_types = storage.GetTypes();
+		for (const auto &phys : key_physical_ids) {
+			scan_ids.emplace_back(phys.index);
+			scan_types.push_back(table_types[phys.index]);
+		}
+		scan_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+		scan_types.push_back(LogicalType::ROW_TYPE);
+
+		TableScanState scan_state;
+		scan_state.Initialize(scan_ids);
+		collection.InitializeScan(context.GetContext(), scan_state.table_state, scan_ids, nullptr);
+
+		DataChunk scan_chunk;
+		scan_chunk.Initialize(Allocator::Get(context), scan_types);
+		vector<LogicalType> key_types(scan_types.begin(), scan_types.end() - 1);
+		DataChunk key_chunk;
+		key_chunk.InitializeEmpty(key_types);
+
+		unsafe_vector<ARTKey> chunk_keys;
+		while (scan_state.table_state.Scan(tx, scan_chunk)) {
+			const auto count = scan_chunk.size();
+			if (count == 0) {
+				scan_chunk.Reset();
+				continue;
+			}
+			for (idx_t c = 0; c < key_physical_ids.size(); c++) {
+				key_chunk.data[c].Reference(scan_chunk.data[c]);
+			}
+			key_chunk.CheckCardinality(count);
+			chunk_keys.resize(count);
+			art.GenerateKeys<>(local_arena, key_chunk, chunk_keys);
+			auto row_ids = scan_chunk.data.back().Values<row_t>();
+			for (idx_t i = 0; i < count; i++) {
+				if (chunk_keys[i].Empty() || !KeyInBounds(chunk_keys[i], bounds)) {
+					continue;
+				}
+				local_entries.emplace_back(chunk_keys[i], row_ids[i].GetValueUnsafe());
+			}
+			scan_chunk.Reset();
+		}
+
+		std::sort(local_entries.begin(), local_entries.end(),
+		          [rev = bounds.reverse](const pair<ARTKey, row_t> &a, const pair<ARTKey, row_t> &b) {
+			          const int cmp = ARTKey::Compare(a.first, b.first);
+			          return rev ? (cmp > 0) : (cmp < 0);
+		          });
+	}
+
+private:
+	unique_ptr<ARTOrderedScanCursor> fast_cursor;
+	vector<unique_ptr<ARTMergeSource>> art_sources;
+	ArenaAllocator local_arena;
+	vector<pair<ARTKey, row_t>> local_entries;
+	idx_t local_pos = 0;
+	unordered_set<row_t> seen_row_ids;
+	bool reverse = false;
+};
+
+struct OrderedIndexScanLocalState : public LocalTableFunctionState {
+	explicit OrderedIndexScanLocalState(ClientContext &context) : fetch_state(context) {
+	}
+
+	ColumnFetchState fetch_state;
+	TableScanState scan_state;
+	DataChunk all_columns;
+	ColumnDataScanState prefetched_scan_state;
+	idx_t batch_index = 0;
+	idx_t rows_scanned = 0;
+};
+
+//! Single-threaded table scan state that emits rows in strict ART key order, either from
+//! pre-fetched LIMIT chunks or from an ordered vector of row IDs.
+class DuckOrderedIndexScanState : public TableScanGlobalState {
+public:
+	DuckOrderedIndexScanState(ClientContext &context, const FunctionData *bind_data_p,
+	                          unique_ptr<ColumnDataCollection> prefetched_p, idx_t scanned_candidates_p)
+	    : TableScanGlobalState(context, bind_data_p), prefetched(std::move(prefetched_p)),
+	      scanned_candidates(scanned_candidates_p) {
+		max_threads = 1;
+	}
+
+	DuckOrderedIndexScanState(ClientContext &context, const FunctionData *bind_data_p, unsafe_vector<row_t> &&row_ids_p,
+	                          StorageLockKey vacuum_lock_p)
+	    : TableScanGlobalState(context, bind_data_p), row_ids(std::move(row_ids_p)),
+	      vacuum_lock(std::move(vacuum_lock_p)) {
+		max_threads = 1;
+	}
+
+	unique_ptr<ColumnDataCollection> prefetched;
+	idx_t scanned_candidates = 0;
+	unsafe_vector<row_t> row_ids;
+	idx_t next_offset = 0;
+	idx_t next_batch_index = 0;
+	TableScanInput scan_input;
+	StorageLockKey vacuum_lock;
+
+public:
+	unique_ptr<LocalTableFunctionState> InitLocalState(ExecutionContext &context,
+	                                                   TableFunctionInitInput &input) override {
+		auto l_state = make_uniq<OrderedIndexScanLocalState>(context.client);
+		if (prefetched) {
+			prefetched->InitializeScan(l_state->prefetched_scan_state);
+			l_state->rows_scanned = scanned_candidates;
+			return std::move(l_state);
+		}
+		if (!row_ids.empty()) {
+			if (input.CanRemoveFilterColumns()) {
+				const idx_t capacity = MinValue<idx_t>(STANDARD_VECTOR_SIZE, row_ids.size());
+				l_state->all_columns.Initialize(context.client, scanned_types, capacity);
+			}
+			l_state->scan_state.Initialize(scan_input, context.client);
+		}
+		return std::move(l_state);
+	}
+
+	void TableScanFunc(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) override {
+		auto &l_state = data_p.local_state->Cast<OrderedIndexScanLocalState>();
+		if (prefetched) {
+			if (prefetched->Scan(l_state.prefetched_scan_state, output)) {
+				l_state.batch_index = next_batch_index++;
+			}
+			return;
+		}
+
+		auto &bind_data = data_p.bind_data->Cast<TableScanBindData>();
+		auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+		auto &tx = DuckTransaction::Get(context, duck_table.catalog);
+		auto &storage = duck_table.GetStorage();
+		const auto &column_ids = scan_input.GetColumnIds();
+
+		while (next_offset < row_ids.size()) {
+			// Keep committed and local row IDs in separate Fetch calls so DataTable::Fetch preserves key order.
+			const bool is_local = row_ids[next_offset] >= MAX_ROW_ID;
+			const idx_t max_end = MinValue<idx_t>(row_ids.size(), next_offset + STANDARD_VECTOR_SIZE);
+			idx_t end = next_offset + 1;
+			while (end < max_end && (row_ids[end] >= MAX_ROW_ID) == is_local) {
+				end++;
+			}
+			const idx_t scan_count = end - next_offset;
+			auto row_id_data = reinterpret_cast<data_ptr_t>(row_ids.data() + next_offset);
+			Vector local_vector(LogicalType::ROW_TYPE, row_id_data, scan_count);
+			next_offset = end;
+			l_state.batch_index = next_batch_index++;
+
+			if (CanRemoveFilterColumns()) {
+				l_state.all_columns.Reset();
+				storage.Fetch(tx, l_state.all_columns, column_ids, local_vector, scan_count, l_state.fetch_state);
+				if (scan_input.GetTableFilters()) {
+					DuckIndexScanState::FilterFetchedRows(l_state.scan_state.GetFilterInfo(), l_state.all_columns);
+				}
+				output.ReferenceColumns(l_state.all_columns, projection_ids);
+			} else {
+				storage.Fetch(tx, output, column_ids, local_vector, scan_count, l_state.fetch_state);
+				if (scan_input.GetTableFilters()) {
+					DuckIndexScanState::FilterFetchedRows(l_state.scan_state.GetFilterInfo(), output);
+				}
+			}
+
+			l_state.rows_scanned += scan_count;
+			if (output.size() > 0) {
+				return;
+			}
+			if (data_p.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
+				data_p.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
+				return;
+			}
+			output.Reset();
+		}
+	}
+
+	double TableScanProgress(ClientContext &, const FunctionData *) const override {
+		if (prefetched || row_ids.empty()) {
+			return 100;
+		}
+		return 100.0 * static_cast<double>(next_offset) / static_cast<double>(row_ids.size());
+	}
+
+	OperatorPartitionData TableScanGetPartitionData(ClientContext &, TableFunctionGetPartitionInput &input) override {
+		auto &l_state = input.local_state->Cast<OrderedIndexScanLocalState>();
+		return OperatorPartitionData(l_state.batch_index);
+	}
+
+	idx_t TableScanRowsScanned(LocalTableFunctionState &state) override {
+		return state.Cast<OrderedIndexScanLocalState>().rows_scanned;
+	}
+
+	idx_t TableScanRowGroupsScanned(LocalTableFunctionState &) override {
+		return 0;
+	}
+};
+
+struct FallbackOrderedScanLocalState : public LocalTableFunctionState {
+	unique_ptr<LocalSourceState> sort_local_state;
+	idx_t batch_index = 0;
+	idx_t rows_scanned = 0;
+};
+
+//! Fallback scan state used when an ordered index scan cannot execute at runtime (e.g. concurrent DROP INDEX
+//! or row threshold exceeded). Scans the table sequentially and sorts using the saved ORDER BY columns so
+//! the scan's FIXED_ORDER contract always holds.
+class DuckFallbackOrderedScanState : public TableScanGlobalState {
+public:
+	DuckFallbackOrderedScanState(ClientContext &context, TableFunctionInitInput &input, DataTable &storage,
+	                             const TableScanBindData &bind_data)
+	    : TableScanGlobalState(context, input.bind_data.get()), row_limit(bind_data.ordered_index_scan->row_limit) {
+		max_threads = 1;
+		auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+		const auto &columns = duck_table.GetColumns();
+		const auto &opts = *bind_data.ordered_index_scan;
+
+		vector<StorageIndex> scan_storage_ids;
+		vector<LogicalType> scan_types;
+		vector<idx_t> empty_col_positions;
+		bool has_row_number = false;
+		scan_storage_ids.reserve(input.column_indexes.size() + opts.order_column_ids.size());
+		scan_types.reserve(input.column_indexes.size() + opts.order_column_ids.size());
+
+		for (idx_t i = 0; i < input.column_indexes.size(); i++) {
+			const auto &col_idx = input.column_indexes[i];
+			scan_storage_ids.push_back(bind_data.table.GetStorageIndex(col_idx));
+			scan_types.push_back(GetScanColumnType(columns, col_idx));
+			if (col_idx.IsEmptyColumn()) {
+				empty_col_positions.push_back(i);
+			}
+			if (col_idx.IsRowNumberColumn()) {
+				has_row_number = true;
+			}
+		}
+
+		// Locate each ORDER BY column in scan_storage_ids, appending any that were pruned from output.
+		vector<BoundOrderByNode> orders;
+		orders.reserve(opts.order_column_ids.size());
+		for (idx_t i = 0; i < opts.order_column_ids.size(); i++) {
+			const auto order_logical = opts.order_column_ids[i];
+			idx_t pos = DConstants::INVALID_INDEX;
+			for (idx_t c = 0; c < input.column_indexes.size(); c++) {
+				const auto &col_idx = input.column_indexes[c];
+				if (!col_idx.IsVirtualColumn() && !col_idx.HasChildren() && col_idx.ToLogical() == order_logical) {
+					pos = c;
+					break;
+				}
+			}
+			if (pos == DConstants::INVALID_INDEX) {
+				pos = scan_storage_ids.size();
+				ColumnIndex order_col_idx(order_logical.index);
+				scan_storage_ids.push_back(bind_data.table.GetStorageIndex(order_col_idx));
+				scan_types.push_back(columns.GetColumn(order_logical).Type());
+			}
+			const auto null_order = i < opts.null_orders.size() ? opts.null_orders[i] : OrderByNullType::NULLS_LAST;
+			orders.emplace_back(opts.direction, null_order, make_uniq<BoundReferenceExpression>(scan_types[pos], pos));
+		}
+
+		vector<idx_t> sort_projection_map;
+		if (input.CanRemoveFilterColumns()) {
+			sort_projection_map = input.projection_ids;
+		} else {
+			sort_projection_map.reserve(input.column_indexes.size());
+			for (idx_t i = 0; i < input.column_indexes.size(); i++) {
+				sort_projection_map.push_back(i);
+			}
+		}
+
+		sort = make_uniq<Sort>(context, orders, scan_types, std::move(sort_projection_map));
+		sort_global_sink = sort->GetGlobalSinkState(context);
+
+		ThreadContext thread_ctx(context);
+		ExecutionContext exec_ctx(context, thread_ctx, nullptr);
+		InterruptState interrupt_state;
+		auto sort_local_sink = sort->GetLocalSinkState(exec_ctx);
+
+		auto &tx = DuckTransaction::Get(context, duck_table.catalog);
+		TableScanState scan_state;
+		if (has_row_number) {
+			scan_state.table_state.row_number_base = 0;
+		}
+		storage.InitializeScan(context, tx, scan_state, scan_storage_ids, input.filters);
+		if (input.sample_options) {
+			TableScanInput sampled_input(scan_storage_ids, input.filters);
+			scan_state.Initialize(sampled_input, context, input.sample_options, storage.GetTotalRows());
+		}
+
+		DataChunk scan_chunk;
+		scan_chunk.Initialize(Allocator::Get(context), scan_types);
+		OperatorSinkInput sink_input {*sort_global_sink, *sort_local_sink, interrupt_state};
+		while (true) {
+			context.InterruptCheck();
+			scan_chunk.Reset();
+			storage.Scan(tx, scan_chunk, scan_state);
+			if (scan_chunk.size() == 0) {
+				break;
+			}
+			for (const auto empty_pos : empty_col_positions) {
+				scan_chunk.data[empty_pos].Reference(Value::BOOLEAN(false), count_t(scan_chunk.size()));
+			}
+			total_rows_scanned += scan_chunk.size();
+			sort->Sink(exec_ctx, scan_chunk, sink_input);
+		}
+
+		OperatorSinkCombineInput combine_input {*sort_global_sink, *sort_local_sink, interrupt_state};
+		sort->Combine(exec_ctx, combine_input);
+		OperatorSinkFinalizeInput finalize_input {*sort_global_sink, interrupt_state};
+		sort->Finalize(context, finalize_input);
+		sort_global_source = sort->GetGlobalSourceState(context, *sort_global_sink);
+	}
+
+	unique_ptr<Sort> sort;
+	unique_ptr<GlobalSinkState> sort_global_sink;
+	unique_ptr<GlobalSourceState> sort_global_source;
+	optional_idx row_limit;
+	idx_t emitted_rows = 0;
+	idx_t next_batch_index = 0;
+	idx_t total_rows_scanned = 0;
+	bool finished = false;
+
+public:
+	unique_ptr<LocalTableFunctionState> InitLocalState(ExecutionContext &context, TableFunctionInitInput &) override {
+		auto l_state = make_uniq<FallbackOrderedScanLocalState>();
+		l_state->sort_local_state = sort->GetLocalSourceState(context, *sort_global_source);
+		l_state->rows_scanned = total_rows_scanned;
+		return std::move(l_state);
+	}
+
+	void TableScanFunc(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) override {
+		if (finished) {
+			return;
+		}
+		auto &l_state = data_p.local_state->Cast<FallbackOrderedScanLocalState>();
+		ThreadContext thread_ctx(context);
+		ExecutionContext exec_ctx(context, thread_ctx, nullptr);
+		InterruptState interrupt_state;
+		OperatorSourceInput source_input {*sort_global_source, *l_state.sort_local_state, interrupt_state};
+
+		auto res = sort->GetData(exec_ctx, output, source_input);
+		if (res == SourceResultType::BLOCKED) {
+			throw InternalException("Fallback ordered table scan unexpectedly blocked while reading sorted output");
+		}
+		if (output.size() > 0) {
+			if (row_limit.IsValid()) {
+				const auto remaining = row_limit.GetIndex() - emitted_rows;
+				if (output.size() >= remaining) {
+					if (output.size() > remaining) {
+						output.Slice(0, remaining);
+					}
+					finished = true;
+				}
+			}
+			emitted_rows += output.size();
+			l_state.batch_index = next_batch_index++;
+		}
+		if (res == SourceResultType::FINISHED) {
+			finished = true;
+		}
+	}
+
+	double TableScanProgress(ClientContext &, const FunctionData *) const override {
+		return finished ? 100.0 : 50.0;
+	}
+
+	OperatorPartitionData TableScanGetPartitionData(ClientContext &, TableFunctionGetPartitionInput &input) override {
+		return OperatorPartitionData(input.local_state->Cast<FallbackOrderedScanLocalState>().batch_index);
+	}
+
+	idx_t TableScanRowsScanned(LocalTableFunctionState &state) override {
+		return state.Cast<FallbackOrderedScanLocalState>().rows_scanned;
+	}
+
+	idx_t TableScanRowGroupsScanned(LocalTableFunctionState &) override {
+		return 0;
+	}
+};
+
+unique_ptr<GlobalTableFunctionState> TryOrderedIndexScanInitGlobal(ClientContext &context,
+                                                                   TableFunctionInitInput &input, DataTable &storage,
+                                                                   const TableScanBindData &bind_data) {
+	const auto &opts = *bind_data.ordered_index_scan;
+	if (bind_data.partitions_to_scan || input.sample_options) {
+		return nullptr;
+	}
+	for (const auto &column : input.column_indexes) {
+		if (column.IsVirtualColumn() && !column.IsRowIdColumn()) {
+			return nullptr;
+		}
+	}
+
+	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+	auto &info = storage.GetDataTableInfo();
+	auto &indexes = info->GetIndexes();
+	if (indexes.Empty()) {
+		return nullptr;
+	}
+
+	if (indexes.HasUnbound()) {
+		info->BindIndexes(context, ART::TYPE_NAME, true);
+	}
+
+	StorageLockKey vacuum_lock;
+	auto &attached = storage.GetAttached();
+	const bool indexed_vacuum_may_move_rowids = attached.GetVacuumRebuildIndexThreshold() > 0 ||
+	                                            StorageCompatibility::FromDatabase(attached).CanPersistRowIdGaps();
+	if (indexed_vacuum_may_move_rowids) {
+		vacuum_lock = DuckTransactionManager::Get(attached).SharedVacuumLock();
+	}
+
+	auto &tx = DuckTransaction::Get(context, storage.GetAttached());
+	auto entry = indexes.FindEntry(opts.index_oid);
+	if (!entry || entry->GetBindState() != IndexBindState::BOUND || !entry->AddedBefore(tx.view.visibility_bound) ||
+	    entry->GetIndexType() != ART::TYPE_NAME) {
+		return nullptr;
+	}
+
+	const auto &columns = duck_table.GetColumns();
+	vector<StorageIndex> storage_ids;
+	vector<LogicalType> scanned_types;
+	storage_ids.reserve(input.column_indexes.size());
+	scanned_types.reserve(input.column_indexes.size());
+	for (const auto &col_idx : input.column_indexes) {
+		storage_ids.push_back(bind_data.table.GetStorageIndex(col_idx));
+		scanned_types.push_back(GetScanColumnType(columns, col_idx));
+	}
+
+	auto &no_const_bind_data = bind_data.CastNoConst<TableScanBindData>();
+
+	// Hold IndexReadHandle only while probing the ART; returning nullptr releases all locks before fallback.
+	auto handle = entry->GetReadHandle<BoundIndex>();
+	const auto &art = handle->Cast<ART>();
+	vector<LogicalIndex> key_logical_ids;
+	vector<PhysicalIndex> key_physical_ids;
+	if (!IndexScan::TryGetOrderPreservingARTKeys(art, columns, key_logical_ids, key_physical_ids)) {
+		return nullptr;
+	}
+
+	const auto preds = IndexScan::ExtractOrderedKeyPredicates(context, columns, input.column_indexes, input.filters,
+	                                                          key_logical_ids, /*resolve_parameters=*/true);
+	ArenaAllocator bounds_arena(Allocator::Get(context));
+	ARTOrderedScanBounds bounds;
+	bool empty_result = false;
+	if (!BuildOrderedScanBounds(art, preds, opts, bounds_arena, bounds, empty_result)) {
+		return nullptr;
+	}
+
+	if (empty_result || (opts.row_limit.IsValid() && opts.row_limit.GetIndex() == 0)) {
+		no_const_bind_data.is_index_scan = true;
+		return make_uniq<DuckOrderedIndexScanState>(context, input.bind_data.get(), unsafe_vector<row_t>(),
+		                                            StorageLockKey());
+	}
+
+	optional_ptr<const ART> deleted_delta;
+	optional_ptr<const ART> added_delta;
+	if (auto delta = handle.FindDelta(IndexDeltaType::DELETED_ROWS_IN_USE)) {
+		deleted_delta = &delta->Cast<ART>();
+	}
+	if (auto delta = handle.FindDelta(IndexDeltaType::ADDED_DATA)) {
+		added_delta = &delta->Cast<ART>();
+	}
+	auto local_table = LocalStorage::Get(context, duck_table.catalog).GetStorage(storage);
+
+	const auto scan_percentage = Settings::Get<IndexScanPercentageSetting>(context);
+	const auto scan_max_count = Settings::Get<IndexScanMaxCountSetting>(context);
+	const auto rows_from_percentage = LossyNumericCast<idx_t>(double(storage.GetTotalRows()) * scan_percentage);
+	const auto candidate_limit = MaxValue<idx_t>(scan_max_count, rows_from_percentage);
+
+	OrderedRowIdStream stream(context, tx, storage, art, deleted_delta, added_delta, key_physical_ids,
+	                          std::move(local_table), bounds);
+
+	// Mode 1: Early-stop LIMIT scan. Fetch small geometric batches in key order until target visible rows pass.
+	if (opts.row_limit.IsValid()) {
+		const idx_t target = opts.row_limit.GetIndex();
+		vector<LogicalType> output_types;
+		if (input.CanRemoveFilterColumns()) {
+			output_types.reserve(input.projection_ids.size());
+			for (const auto proj_id : input.projection_ids) {
+				output_types.push_back(scanned_types[proj_id]);
+			}
+		} else {
+			output_types = scanned_types;
+		}
+
+		auto prefetched = make_uniq<ColumnDataCollection>(context, output_types);
+		ColumnDataAppendState append_state;
+		prefetched->InitializeAppend(append_state);
+
+		TableScanInput scan_input(storage_ids, input.filters);
+		TableScanState filter_scan_state;
+		const bool has_filters = input.filters && input.filters->HasFilters();
+		if (has_filters) {
+			filter_scan_state.Initialize(scan_input, context);
+		}
+		ColumnFetchState fetch_state(context);
+
+		idx_t batch_size = MinValue<idx_t>(MaxValue<idx_t>(target, 1), STANDARD_VECTOR_SIZE);
+		idx_t fetch_capacity = 0;
+		DataChunk fetch_chunk;
+		DataChunk projected_chunk;
+		if (input.CanRemoveFilterColumns()) {
+			projected_chunk.InitializeEmpty(output_types);
+		}
+
+		unsafe_vector<row_t> batch_row_ids;
+		idx_t collected = 0;
+		idx_t inspected = 0;
+		while (collected < target && !stream.Exhausted()) {
+			if (inspected >= candidate_limit) {
+				return nullptr;
+			}
+			const idx_t to_pull = MinValue<idx_t>(batch_size, candidate_limit - inspected);
+			batch_row_ids.clear();
+			stream.NextBatch(batch_row_ids, to_pull);
+			if (batch_row_ids.empty()) {
+				break;
+			}
+			inspected += batch_row_ids.size();
+
+			if (batch_row_ids.size() > fetch_capacity) {
+				fetch_capacity =
+				    MinValue<idx_t>(MaxValue<idx_t>(batch_row_ids.size(), batch_size), STANDARD_VECTOR_SIZE);
+				fetch_chunk.Destroy();
+				fetch_chunk.Initialize(Allocator::Get(context), scanned_types, fetch_capacity);
+			} else {
+				fetch_chunk.Reset();
+			}
+
+			auto row_id_data = reinterpret_cast<data_ptr_t>(batch_row_ids.data());
+			Vector row_id_vec(LogicalType::ROW_TYPE, row_id_data, batch_row_ids.size());
+			storage.Fetch(tx, fetch_chunk, storage_ids, row_id_vec, batch_row_ids.size(), fetch_state);
+			if (has_filters) {
+				DuckIndexScanState::FilterFetchedRows(filter_scan_state.GetFilterInfo(), fetch_chunk);
+			}
+
+			const idx_t surviving = fetch_chunk.size();
+			if (surviving > 0) {
+				const idx_t remaining = target - collected;
+				if (surviving > remaining) {
+					fetch_chunk.Slice(0, remaining);
+				}
+				if (input.CanRemoveFilterColumns()) {
+					projected_chunk.ReferenceColumns(fetch_chunk, input.projection_ids);
+					prefetched->Append(append_state, projected_chunk);
+				} else {
+					prefetched->Append(append_state, fetch_chunk);
+				}
+				collected += fetch_chunk.size();
+				batch_size = MinValue<idx_t>(MaxValue<idx_t>(target - collected, 1), STANDARD_VECTOR_SIZE);
+			} else {
+				batch_size = MinValue<idx_t>(MaxValue<idx_t>(batch_size * 4, 16), STANDARD_VECTOR_SIZE);
+			}
+		}
+
+		no_const_bind_data.is_index_scan = true;
+		return make_uniq<DuckOrderedIndexScanState>(context, input.bind_data.get(), std::move(prefetched), inspected);
+	}
+
+	// Mode 2: Unbounded ordered scan (no LIMIT). Bail out to sequential scan + Sort if candidate count is large.
+	unsafe_vector<row_t> row_ids;
+	while (!stream.Exhausted()) {
+		const idx_t remaining_allowance = candidate_limit + 1 - row_ids.size();
+		const idx_t prev_size = row_ids.size();
+		stream.NextBatch(row_ids, MinValue<idx_t>(remaining_allowance, STANDARD_VECTOR_SIZE));
+		if (row_ids.size() > candidate_limit) {
+			return nullptr;
+		}
+		if (row_ids.size() == prev_size) {
+			break;
+		}
+	}
+
+	auto g_state =
+	    make_uniq<DuckOrderedIndexScanState>(context, input.bind_data.get(), std::move(row_ids), std::move(vacuum_lock));
+	if (input.CanRemoveFilterColumns()) {
+		g_state->projection_ids = input.projection_ids;
+	}
+	g_state->scanned_types = std::move(scanned_types);
+	g_state->scan_input = TableScanInput(std::move(storage_ids), input.filters);
+	no_const_bind_data.is_index_scan = true;
+	return std::move(g_state);
+}
+
+unique_ptr<GlobalTableFunctionState> OrderedIndexScanInitGlobal(ClientContext &context, TableFunctionInitInput &input,
+                                                                DataTable &storage,
+                                                                const TableScanBindData &bind_data) {
+	if (auto state = TryOrderedIndexScanInitGlobal(context, input, storage, bind_data)) {
+		return state;
+	}
+	return make_uniq<DuckFallbackOrderedScanState>(context, input, storage, bind_data);
+}
+
+} // namespace
+
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	D_ASSERT(input.bind_data);
 
 	auto &bind_data = input.bind_data->Cast<TableScanBindData>();
 	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
 	auto &storage = duck_table.GetStorage();
+
+	if (bind_data.ordered_index_scan) {
+		return OrderedIndexScanInitGlobal(context, input, storage, bind_data);
+	}
 
 	// Can't index scan without filters.
 	if (!input.filters) {
@@ -1108,12 +1984,38 @@ void TableScanGetMetrics(TableFunctionGetMetricsInput &input) {
 	input.operator_metrics.total_row_groups_to_scan = gstate.total_row_groups_to_scan;
 }
 
+void OrderedIndexScanOptions::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<idx_t>(100, "index_oid", index_oid);
+	serializer.WriteProperty<idx_t>(101, "prefix_count", prefix_count);
+	serializer.WriteProperty<OrderType>(102, "direction", direction);
+	serializer.WritePropertyWithDefault<optional_idx>(103, "row_limit", row_limit, optional_idx());
+	serializer.WriteProperty<vector<LogicalIndex>>(104, "order_column_ids", order_column_ids);
+	serializer.WriteProperty<vector<OrderByNullType>>(105, "null_orders", null_orders);
+	serializer.WritePropertyWithDefault<vector<Value>>(106, "prefix_constants", prefix_constants, vector<Value>());
+}
+
+unique_ptr<OrderedIndexScanOptions> OrderedIndexScanOptions::Deserialize(Deserializer &deserializer) {
+	auto result = make_uniq<OrderedIndexScanOptions>();
+	result->index_oid = deserializer.ReadProperty<idx_t>(100, "index_oid");
+	result->prefix_count = deserializer.ReadProperty<idx_t>(101, "prefix_count");
+	result->direction = deserializer.ReadProperty<OrderType>(102, "direction");
+	result->row_limit = deserializer.ReadPropertyWithExplicitDefault<optional_idx>(103, "row_limit", optional_idx());
+	result->order_column_ids = deserializer.ReadProperty<vector<LogicalIndex>>(104, "order_column_ids");
+	result->null_orders = deserializer.ReadProperty<vector<OrderByNullType>>(105, "null_orders");
+	result->prefix_constants =
+	    deserializer.ReadPropertyWithExplicitDefault<vector<Value>>(106, "prefix_constants", vector<Value>());
+	return result;
+}
+
 InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput &input) {
 	InsertionOrderPreservingMap<string> result;
 	auto &bind_data = input.bind_data->Cast<TableScanBindData>();
 	result["Table"] = bind_data.table.schema.GetQualifiedName(bind_data.table.name)
 	                      .ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
 	result["Type"] = bind_data.is_index_scan ? "Index Scan" : "Sequential Scan";
+	if (bind_data.ordered_index_scan) {
+		result["Order"] = bind_data.ordered_index_scan->direction == OrderType::DESCENDING ? "DESC" : "ASC";
+	}
 	return result;
 }
 
@@ -1130,6 +2032,8 @@ static void TableScanSerialize(Serializer &serializer, const optional_ptr<const 
 	serializer.WritePropertyWithDefault(105, "result_ids", unsafe_vector<row_t>());
 	serializer.WritePropertyWithDefault<QualifiedName>(
 	    106, "qualified_name", bind_data.table.schema.GetQualifiedName(bind_data.table.name), QualifiedName());
+	serializer.WritePropertyWithDefault<unique_ptr<OrderedIndexScanOptions>>(107, "ordered_index_scan",
+	                                                                         bind_data.ordered_index_scan, nullptr);
 }
 
 static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
@@ -1145,6 +2049,8 @@ static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer,
 	if (qualified_name.Path().empty()) {
 		qualified_name = QualifiedName(catalog, schema, table);
 	}
+	auto ordered_index_scan =
+	    deserializer.ReadPropertyWithDefault<unique_ptr<OrderedIndexScanOptions>>(107, "ordered_index_scan");
 	auto &catalog_entry = Catalog::GetEntry<TableCatalogEntry>(deserializer.Get<ClientContext &>(), qualified_name);
 	if (catalog_entry.type != CatalogType::TABLE_ENTRY) {
 		throw SerializationException("Cant find table for %s.%s", schema, table);
@@ -1152,6 +2058,13 @@ static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer,
 	auto result = make_uniq<TableScanBindData>(catalog_entry.Cast<DuckTableEntry>());
 	result->is_index_scan = is_index_scan;
 	result->is_create_index = is_create_index;
+	if (ordered_index_scan) {
+		result->ordered_index_scan = std::move(ordered_index_scan);
+		function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
+		function.late_materialization = false;
+		function.sampling_pushdown = false;
+		function.set_partitions_to_scan = nullptr;
+	}
 	return std::move(result);
 }
 
@@ -1214,6 +2127,9 @@ static string TableScanToSQLGuard(const LogicalGet &get, bool has_input) {
 	}
 	if (data.partitions_to_scan) {
 		return "bound_scan_partitions";
+	}
+	if (data.ordered_index_scan) {
+		return "ordered_index_scan";
 	}
 	const bool has_filters = get.table_filters.HasFilters() || get.dynamic_filters;
 	for (auto &index : get.GetColumnIds()) {
