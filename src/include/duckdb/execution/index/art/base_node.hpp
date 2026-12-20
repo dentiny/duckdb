@@ -80,6 +80,22 @@ public:
 		return OptionalNodePtr();
 	}
 
+	//! Get the last child node <= byte, if it exists, and update byte.
+	static OptionalNodePtr GetPrevChildNode(const BaseNode &n, uint8_t &byte) {
+		for (idx_t i = n.count; i > 0; i--) {
+			const auto idx = i - 1;
+			if (n.key[idx] <= byte) {
+				if (!n.children[idx].HasMetadata()) {
+					throw InternalException("empty child i = %d for byte %d in BaseNode::GetPrevChildNode", idx,
+					                        n.key[idx]);
+				}
+				byte = n.key[idx];
+				return n.children[idx];
+			}
+		}
+		return OptionalNodePtr();
+	}
+
 	//! Get the child at byte.
 	static unsafe_optional_ptr<NodePtr> GetChild(BaseNode &n, const uint8_t byte, const bool unsafe = false) {
 		for (uint8_t i = 0; i < n.count; i++) {

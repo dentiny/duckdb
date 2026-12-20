@@ -245,6 +245,24 @@ OptionalNodePtr NodePtr::GetNextChildNode(const ART &art, uint8_t &byte) const {
 	}
 }
 
+OptionalNodePtr NodePtr::GetPrevChildNode(const ART &art, uint8_t &byte) const {
+	D_ASSERT(HasMetadata());
+	auto type = GetType();
+	ConstNodeHandle handle(art, *this);
+	switch (type) {
+	case NType::NODE_4:
+		return Node4::GetPrevChildNode(handle.Get<Node4>(), byte);
+	case NType::NODE_16:
+		return Node16::GetPrevChildNode(handle.Get<Node16>(), byte);
+	case NType::NODE_48:
+		return Node48::GetPrevChildNode(handle.Get<Node48>(), byte);
+	case NType::NODE_256:
+		return Node256::GetPrevChildNode(handle.Get<Node256>(), byte);
+	default:
+		throw InternalException("Invalid node type for GetPrevChildNode: %d.", type);
+	}
+}
+
 bool NodePtr::HasByte(const ART &art, const uint8_t byte) const {
 	D_ASSERT(HasMetadata());
 

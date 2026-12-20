@@ -51,8 +51,15 @@ public:
 
 	//! Returns true, if key_bytes contains all bytes of key.
 	bool Contains(const ARTKey &key) const;
+	//! Compares the column key prefix against key. Returns <0, 0, or >0.
+	//! Returns 0 when key_bytes starts with all bytes of key.
+	int ComparePrefix(const ARTKey &key, const uint8_t nested_depth) const;
 	//! Returns true, if key_bytes is greater than [or equal to] the key.
 	bool GreaterThan(const ARTKey &key, const bool equal, const uint8_t nested_depth) const;
+	//! Returns true if the column key has passed upper_bound in forward prefix-aware order.
+	bool IsPastUpperBound(const ARTKey &upper_bound, const bool equal, const uint8_t nested_depth) const;
+	//! Returns true if the column key has passed lower_bound in reverse prefix-aware order.
+	bool IsPastLowerBound(const ARTKey &lower_bound, const bool equal, const uint8_t nested_depth) const;
 
 private:
 	unsafe_vector<uint8_t> key_bytes;
@@ -151,6 +158,54 @@ struct KeyRowIdOutput {
 	}
 };
 
+//! Output policy that appends row IDs in key order without copying keys or sorting row IDs.
+struct OrderedRowIdOutput {
+	unsafe_vector<row_t> &row_ids;
+	const idx_t capacity;
+
+	OrderedRowIdOutput(unsafe_vector<row_t> &row_ids_p, const idx_t capacity_p)
+	    : row_ids(row_ids_p), capacity(capacity_p) {
+	}
+
+	bool TryAdd(const row_t rid) {
+		if (row_ids.size() >= capacity) {
+			return false;
+		}
+		row_ids.push_back(rid);
+		return true;
+	}
+	void SetKey(const IteratorKey &, const idx_t) {
+	}
+};
+
+//! Output policy that appends (ARTKey, row_id) pairs in key order for k-way merging.
+struct OrderedKeyRowIdOutput {
+	ArenaAllocator &arena;
+	unsafe_vector<ARTKey> &keys;
+	unsafe_vector<row_t> &row_ids;
+	const idx_t capacity;
+	const_data_ptr_t key_data = nullptr;
+	idx_t key_len = 0;
+
+	OrderedKeyRowIdOutput(ArenaAllocator &arena_p, unsafe_vector<ARTKey> &keys_p, unsafe_vector<row_t> &row_ids_p,
+	                      const idx_t capacity_p)
+	    : arena(arena_p), keys(keys_p), row_ids(row_ids_p), capacity(capacity_p) {
+	}
+
+	bool TryAdd(const row_t rid) {
+		if (row_ids.size() >= capacity) {
+			return false;
+		}
+		keys.push_back(ARTKey::CreateARTKeyFromBytes(arena, key_data, key_len));
+		row_ids.push_back(rid);
+		return true;
+	}
+	void SetKey(const IteratorKey &current_key, const idx_t column_key_len) {
+		key_data = current_key.Data();
+		key_len = column_key_len;
+	}
+};
+
 //! Scanning state. The scanning output policies allow us to pass in a capacity while scanning, so that when the
 //! scan fills up the capacity, we can pause the scan state at that location, and resume scanning later.
 enum class ARTScanProgress : uint8_t { COMPLETED = 0, PAUSED = 1 };
@@ -165,16 +220,26 @@ public:
 	IteratorKey current_key;
 
 public:
-	//! Templated scan implementation. Output policy defines how results are emitted.
+	//! Templated forward scan implementation. Output policy defines how results are emitted.
 	//! Returns COMPLETED if scan finished, PAUSED if stopped due to output capacity.
 	template <typename Output>
 	ARTScanProgress Scan(const ARTKey &upper_bound, Output &output, bool equal);
 
+	//! Templated reverse scan implementation. Scans downward until passing lower_bound.
+	//! Returns COMPLETED if scan finished, PAUSED if stopped due to output capacity.
+	template <typename Output>
+	ARTScanProgress ScanReverse(const ARTKey &lower_bound, Output &output, bool equal);
+
 	//! Finds the minimum (leaf) of the current subtree.
 	void FindMinimum(NodePtr current_ptr);
+	//! Finds the maximum (leaf) of the current subtree.
+	void FindMaximum(NodePtr current_ptr);
 	//! Finds the lower bound of the ART and adds the nodes to the stack. Returns false, if the lower
-	//! bound exceeds the maximum value of the ART.
+	//! bound exceeds the maximum value of the ART. Supports both full keys and compound prefix keys.
 	bool LowerBound(NodePtr current_ptr, const ARTKey &key, const bool equal);
+	//! Finds the upper bound of the ART and adds the nodes to the stack. Returns false, if the upper
+	//! bound is smaller than the minimum value of the ART. Supports both full keys and compound prefix keys.
+	bool UpperBound(NodePtr current_ptr, const ARTKey &key, const bool equal);
 
 	//! Returns the nested depth.
 	uint8_t GetNestedDepth() const {
@@ -211,10 +276,49 @@ private:
 	ResumeScanState resume_state;
 
 private:
+	template <typename Output, bool REVERSE>
+	ARTScanProgress ScanInternal(const ARTKey &bound, Output &output, bool equal);
 	//! Goes to the next leaf in the ART and sets it as last_leaf_ptr,
 	//! returns false if there is no next leaf.
 	bool Next();
+	//! Goes to the previous leaf in the ART and sets it as last_leaf_ptr,
+	//! returns false if there is no previous leaf.
+	bool Prev();
 	//! Pop the top node from the stack of iterator entries and adjust the current key.
 	void PopNode();
+};
+
+//! Inclusive/exclusive prefix-aware key range and direction for an ordered ART scan.
+struct ARTOrderedScanBounds {
+	ARTKey lower_bound;
+	bool lower_inclusive = true;
+	ARTKey upper_bound;
+	bool upper_inclusive = true;
+	bool reverse = false;
+};
+
+//! Streaming ordered cursor over a single ART within prefix-aware bounds.
+//! The caller must hold an IndexReadHandle on the owning IndexEntry for the cursor's lifetime.
+class ARTOrderedScanCursor {
+public:
+	ARTOrderedScanCursor(const ART &art, const ARTOrderedScanBounds &bounds);
+
+	bool Exhausted() const {
+		return exhausted;
+	}
+
+	//! Appends up to max_count row IDs in key order.
+	void NextBatch(unsafe_vector<row_t> &row_ids, idx_t max_count);
+	//! Appends up to max_count (key, row_id) pairs in key order.
+	void NextBatchWithKeys(ArenaAllocator &arena, unsafe_vector<ARTKey> &keys, unsafe_vector<row_t> &row_ids,
+	                       idx_t max_count);
+
+private:
+	const ART &art;
+	Iterator it;
+	ARTKey stop_bound;
+	bool stop_inclusive = true;
+	bool reverse = false;
+	bool exhausted = false;
 };
 } // namespace duckdb

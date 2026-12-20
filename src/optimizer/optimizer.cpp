@@ -30,6 +30,7 @@
 #include "duckdb/optimizer/join_simplification.hpp"
 #include "duckdb/optimizer/limit_pushdown.hpp"
 #include "duckdb/optimizer/mark_join_simplifier.hpp"
+#include "duckdb/optimizer/ordered_index_scan.hpp"
 #include "duckdb/optimizer/regex_range_filter.hpp"
 #include "duckdb/optimizer/remove_duplicate_groups.hpp"
 #include "duckdb/optimizer/remove_redundant_distinct.hpp"
@@ -495,6 +496,14 @@ void Optimizer::RunBuiltInOptimizers() {
 		LimitPushdown limit_pushdown;
 		plan = limit_pushdown.Optimize(std::move(plan));
 	});
+
+	// eliminate ORDER BY / downgrade TopN to LIMIT when an order-preserving ART scan satisfies the order
+	if (!plan->CTEContainsDML()) {
+		RunOptimizer(OptimizerType::ORDERED_INDEX_SCAN, [&]() {
+			OrderedIndexScanOptimizer ordered_index_scan(context);
+			plan = ordered_index_scan.Optimize(std::move(plan));
+		});
+	}
 
 	// order row groups by their statistics and prune them for ORDER BY + LIMIT/OFFSET
 	// Skip when the plan contains a DML CTE. The row groups to skip for the OFFSET are chosen from the

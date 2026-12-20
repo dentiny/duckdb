@@ -1,0 +1,178 @@
+# name: test/sql/index/art/scan/test_art_ordered_index_scan_tx.test
+# description: Test ordered ART index scan with LocalStorage, MVCC deltas, self-insert, and fallback threshold
+# group: [scan]
+
+statement ok
+CREATE TABLE orders (
+    w_id INT NOT NULL,
+    d_id INT NOT NULL,
+    o_id INT NOT NULL,
+    note VARCHAR,
+    PRIMARY KEY (w_id, d_id, o_id)
+);
+
+statement ok
+INSERT INTO orders VALUES
+    (1, 1, 10, 'c10'),
+    (1, 1, 20, 'c20'),
+    (1, 1, 30, 'c30');
+
+# 1. LocalStorage INSERT, UPDATE, and DELETE within an active transaction
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO orders VALUES (1, 1, 5, 'local_min'), (1, 1, 40, 'local_max'), (1, 1, 25, 'local_mid');
+
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC LIMIT 2;
+----
+5	local_min
+10	c10
+
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id DESC LIMIT 2;
+----
+40	local_max
+30	c30
+
+# Unbounded ordered scan interleaving committed and local rows in exact key order
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC;
+----
+5	local_min
+10	c10
+20	c20
+25	local_mid
+30	c30
+40	local_max
+
+# Delete both a committed row and a local row, and update another committed row
+statement ok
+DELETE FROM orders WHERE w_id = 1 AND d_id = 1 AND o_id IN (5, 10, 40);
+
+statement ok
+UPDATE orders SET o_id = 35, note = 'updated_35' WHERE w_id = 1 AND d_id = 1 AND o_id = 20;
+
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC LIMIT 2;
+----
+25	local_mid
+30	c30
+
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id DESC LIMIT 2;
+----
+35	updated_35
+30	c30
+
+statement ok
+ROLLBACK;
+
+# After rollback, original committed rows are back
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC LIMIT 1;
+----
+10	c10
+
+# 2. Multi-connection MVCC isolation and DELETED_ROWS_IN_USE delta index
+statement ok con1
+BEGIN;
+
+# con1 takes a snapshot before con2 deletes o_id = 10 and inserts o_id = 1 and o_id = 50
+query IT con1
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC LIMIT 1;
+----
+10	c10
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DELETE FROM orders WHERE w_id = 1 AND d_id = 1 AND o_id = 10;
+
+statement ok con2
+INSERT INTO orders VALUES (1, 1, 1, 'new_min'), (1, 1, 50, 'new_max');
+
+statement ok con2
+COMMIT;
+
+# con1 must still see deleted o_id = 10 (via DELETED_ROWS_IN_USE delta) and NOT see 1 or 50
+query IT con1
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC LIMIT 2;
+----
+10	c10
+20	c20
+
+query IT con1
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id DESC LIMIT 1;
+----
+30	c30
+
+# New snapshot sees 1 as min and 50 as max, and skips deleted 10
+query IT con2
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id ASC LIMIT 2;
+----
+1	new_min
+20	c20
+
+query IT con2
+SELECT o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id DESC LIMIT 2;
+----
+50	new_max
+30	c30
+
+statement ok con1
+COMMIT;
+
+# 3. Self-insert: must NOT deadlock on IndexEntry phase-fair StorageLock
+statement ok
+INSERT INTO orders
+SELECT 2, 1, o_id, note FROM orders WHERE w_id = 1 AND d_id = 1 ORDER BY o_id DESC LIMIT 2;
+
+query IT
+SELECT o_id, note FROM orders WHERE w_id = 2 AND d_id = 1 ORDER BY o_id ASC;
+----
+30	c30
+50	new_max
+
+# 4. Candidate threshold exceeded: fallback to sequential scan + Sort preserves exact order
+statement ok
+CREATE TABLE big_prefix (k INT NOT NULL, v INT NOT NULL, PRIMARY KEY (k, v));
+
+statement ok
+INSERT INTO big_prefix SELECT 1, i FROM range(100) t(i);
+
+statement ok
+SET index_scan_max_count = 5;
+
+statement ok
+SET index_scan_percentage = 0.0;
+
+query I
+SELECT v FROM big_prefix WHERE k = 1 ORDER BY v DESC LIMIT 3;
+----
+99
+98
+97
+
+# Exceeding candidate_limit (10 > 5) triggers fallback sequential scan + Sort while keeping exact order
+query I
+SELECT v FROM big_prefix WHERE k = 1 ORDER BY v DESC LIMIT 10;
+----
+99
+98
+97
+96
+95
+94
+93
+92
+91
+90
+
+statement ok
+RESET index_scan_max_count;
+
+statement ok
+RESET index_scan_percentage;

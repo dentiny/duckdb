@@ -9,6 +9,7 @@
 #include "duckdb/execution/index/art/node256_leaf.hpp"
 #include "duckdb/execution/index/art/node_handle.hpp"
 #include "duckdb/execution/index/art/prefix_handle.hpp"
+#include "duckdb/execution/index/index_lock.hpp"
 
 namespace duckdb {
 
@@ -64,6 +65,24 @@ bool IteratorKey::Contains(const ARTKey &key) const {
 	return true;
 }
 
+int IteratorKey::ComparePrefix(const ARTKey &key, const uint8_t nested_depth) const {
+	D_ASSERT(Size() >= nested_depth);
+	const auto this_len = Size() - nested_depth;
+	const auto min_len = MinValue<idx_t>(this_len, key.len);
+	for (idx_t i = 0; i < min_len; i++) {
+		if (key_bytes[i] < key.data[i]) {
+			return -1;
+		}
+		if (key_bytes[i] > key.data[i]) {
+			return 1;
+		}
+	}
+	if (this_len < key.len) {
+		return -1;
+	}
+	return 0;
+}
+
 bool IteratorKey::GreaterThan(const ARTKey &key, const bool equal, const uint8_t nested_depth) const {
 	for (idx_t i = 0; i < MinValue<idx_t>(Size(), key.len); i++) {
 		if (key_bytes[i] > key.data[i]) {
@@ -79,18 +98,30 @@ bool IteratorKey::GreaterThan(const ARTKey &key, const bool equal, const uint8_t
 	return equal ? this_len > key.len : this_len >= key.len;
 }
 
+bool IteratorKey::IsPastUpperBound(const ARTKey &upper_bound, const bool equal, const uint8_t nested_depth) const {
+	const auto cmp = ComparePrefix(upper_bound, nested_depth);
+	return equal ? cmp > 0 : cmp >= 0;
+}
+
+bool IteratorKey::IsPastLowerBound(const ARTKey &lower_bound, const bool equal, const uint8_t nested_depth) const {
+	const auto cmp = ComparePrefix(lower_bound, nested_depth);
+	return equal ? cmp < 0 : cmp <= 0;
+}
+
 //===--------------------------------------------------------------------===//
 // Iterator
 //===--------------------------------------------------------------------===//
 
-template <typename Output>
-ARTScanProgress Iterator::Scan(const ARTKey &upper_bound, Output &output, bool equal) {
+template <typename Output, bool REVERSE>
+ARTScanProgress Iterator::ScanInternal(const ARTKey &bound, Output &output, bool equal) {
 	bool has_next;
 	do {
-		// An empty upper bound indicates that no upper bound exists.
-		if (!upper_bound.Empty()) {
+		// An empty bound indicates that no bound exists.
+		if (!bound.Empty()) {
 			if (status == GateStatus::GATE_NOT_SET || entered_nested_leaf) {
-				if (current_key.GreaterThan(upper_bound, equal, nested_depth)) {
+				const bool past_bound = REVERSE ? current_key.IsPastLowerBound(bound, equal, nested_depth)
+				                                : current_key.IsPastUpperBound(bound, equal, nested_depth);
+				if (past_bound) {
 					return ARTScanProgress::COMPLETED;
 				}
 			}
@@ -132,7 +163,7 @@ ARTScanProgress Iterator::Scan(const ARTKey &upper_bound, Output &output, bool e
 		case NType::NODE_15_LEAF:
 		case NType::NODE_256_LEAF: {
 			// If we haven't traversed this leaf yet, set nested_started to true (allows us to pick up iteration again
-			// in case we fill the output with capacity.
+			// in case we fill the output with capacity).
 			if (!resume_state.nested_started) {
 				resume_state.nested_byte = 0;
 				resume_state.nested_started = true;
@@ -160,15 +191,29 @@ ARTScanProgress Iterator::Scan(const ARTKey &upper_bound, Output &output, bool e
 		}
 
 		entered_nested_leaf = false;
-		has_next = Next();
+		has_next = REVERSE ? Prev() : Next();
 	} while (has_next);
 	return ARTScanProgress::COMPLETED;
+}
+
+template <typename Output>
+ARTScanProgress Iterator::Scan(const ARTKey &upper_bound, Output &output, bool equal) {
+	return ScanInternal<Output, false>(upper_bound, output, equal);
+}
+
+template <typename Output>
+ARTScanProgress Iterator::ScanReverse(const ARTKey &lower_bound, Output &output, bool equal) {
+	return ScanInternal<Output, true>(lower_bound, output, equal);
 }
 
 // Explicit template instantiations for the output policies.
 template ARTScanProgress Iterator::Scan<RowIdSetOutput>(const ARTKey &, RowIdSetOutput &, bool);
 template ARTScanProgress Iterator::Scan<RowIdVectorOutput>(const ARTKey &, RowIdVectorOutput &, bool);
 template ARTScanProgress Iterator::Scan<KeyRowIdOutput>(const ARTKey &, KeyRowIdOutput &, bool);
+template ARTScanProgress Iterator::Scan<OrderedRowIdOutput>(const ARTKey &, OrderedRowIdOutput &, bool);
+template ARTScanProgress Iterator::Scan<OrderedKeyRowIdOutput>(const ARTKey &, OrderedKeyRowIdOutput &, bool);
+template ARTScanProgress Iterator::ScanReverse<OrderedRowIdOutput>(const ARTKey &, OrderedRowIdOutput &, bool);
+template ARTScanProgress Iterator::ScanReverse<OrderedKeyRowIdOutput>(const ARTKey &, OrderedKeyRowIdOutput &, bool);
 
 void Iterator::FindMinimum(NodePtr current_ptr) {
 	while (current_ptr.HasMetadata()) {
@@ -229,24 +274,80 @@ void Iterator::FindMinimum(NodePtr current_ptr) {
 	throw InternalException("ART Iterator::FindMinimum: Reached node without metadata");
 }
 
+void Iterator::FindMaximum(NodePtr current_ptr) {
+	while (current_ptr.HasMetadata()) {
+		// Found the maximum.
+		if (current_ptr.IsAnyLeaf()) {
+			last_leaf_ptr = current_ptr;
+			return;
+		}
+
+		// We are passing a gate node.
+		if (current_ptr.GetGateStatus() == GateStatus::GATE_SET) {
+			D_ASSERT(status == GateStatus::GATE_NOT_SET);
+			status = GateStatus::GATE_SET;
+			entered_nested_leaf = true;
+			nested_depth = 0;
+		}
+
+		// Traverse the prefix.
+		if (current_ptr.GetType() == NType::PREFIX) {
+			NodePtr child_ptr;
+			{
+				ConstNodeHandle handle(art, current_ptr);
+				auto data = handle.GetPtr();
+				auto count = data[art.PrefixCount()];
+
+				for (idx_t i = 0; i < count; i++) {
+					current_key.Push(data[i]);
+					if (status == GateStatus::GATE_SET) {
+						row_id[nested_depth] = data[i];
+						nested_depth++;
+						D_ASSERT(nested_depth < PrefixHandle::ROW_ID_SIZE);
+					}
+				}
+				child_ptr = ConstPrefixHandle::ChildRef(art, handle);
+			}
+			nodes.emplace(current_ptr, 0);
+			current_ptr = child_ptr;
+			continue;
+		}
+
+		// Go to the rightmost entry in the current node.
+		uint8_t byte = NumericLimits<uint8_t>::Maximum();
+		auto child_ptr = current_ptr.GetPrevChildNode(art, byte);
+		D_ASSERT(child_ptr);
+
+		// Move to the rightmost node.
+		current_key.Push(byte);
+		if (status == GateStatus::GATE_SET) {
+			row_id[nested_depth] = byte;
+			nested_depth++;
+			D_ASSERT(nested_depth < PrefixHandle::ROW_ID_SIZE);
+		}
+		nodes.emplace(current_ptr, byte);
+		current_ptr = child_ptr.Get();
+	}
+	throw InternalException("ART Iterator::FindMaximum: Reached node without metadata");
+}
+
 bool Iterator::LowerBound(NodePtr current_ptr, const ARTKey &key, const bool equal) {
 	idx_t depth = 0;
 
 	while (current_ptr.HasMetadata()) {
-		// We found any leaf node, or a gate.
-		if (current_ptr.IsAnyLeaf() || current_ptr.GetGateStatus() == GateStatus::GATE_SET) {
+		if (depth == key.len) {
 			D_ASSERT(status == GateStatus::GATE_NOT_SET);
-			D_ASSERT(current_key.Size() == key.len);
-			if (!equal && current_key.Contains(key)) {
+			if (!equal) {
 				return Next();
 			}
-
-			if (current_ptr.GetGateStatus() == GateStatus::GATE_SET) {
-				FindMinimum(current_ptr);
-			} else {
-				last_leaf_ptr = current_ptr;
-			}
+			FindMinimum(current_ptr);
 			return true;
+		}
+
+		// We found any leaf node, or a gate before consuming all bytes of key.
+		if (current_ptr.IsAnyLeaf() || current_ptr.GetGateStatus() == GateStatus::GATE_SET) {
+			D_ASSERT(status == GateStatus::GATE_NOT_SET);
+			return Next();
 		}
 
 		D_ASSERT(current_ptr.GetGateStatus() == GateStatus::GATE_NOT_SET);
@@ -282,7 +383,6 @@ bool Iterator::LowerBound(NodePtr current_ptr, const ARTKey &key, const bool equ
 			ConstNodeHandle handle(art, current_ptr);
 			auto data = handle.GetPtr();
 			prefix_count = data[art.PrefixCount()];
-			// Copy the child locator before releasing the prefix handle.
 			prefix_child_ptr = ConstPrefixHandle::ChildRef(art, handle);
 
 			for (idx_t i = 0; i < prefix_count; i++) {
@@ -291,30 +391,111 @@ bool Iterator::LowerBound(NodePtr current_ptr, const ARTKey &key, const bool equ
 			nodes.emplace(current_ptr, 0);
 		}
 
-		// Compare the copied prefix bytes with the key bytes.
-		for (idx_t i = 0; i < prefix_count; i++) {
-			// We found a prefix byte that is less than its corresponding key byte.
-			// I.e., the subsequent node is lesser than the key. Thus, the next node
-			// is the lower bound.
+		// Compare the copied prefix bytes with the remaining key bytes.
+		const auto compare_len = MinValue<idx_t>(prefix_count, key.len - depth);
+		for (idx_t i = 0; i < compare_len; i++) {
 			if (current_key[prefix_offset + i] < key[depth + i]) {
 				return Next();
 			}
-
-			// We found a prefix byte that is greater than its corresponding key byte.
-			// I.e., the subsequent node is greater than the key. Thus, the minimum is
-			// the lower bound.
 			if (current_key[prefix_offset + i] > key[depth + i]) {
 				FindMinimum(prefix_child_ptr);
 				return true;
 			}
 		}
 
-		// The prefix matches the key.
-		depth += prefix_count;
+		depth += compare_len;
+		if (depth == key.len) {
+			if (!equal) {
+				return Next();
+			}
+			FindMinimum(prefix_child_ptr);
+			return true;
+		}
 		current_ptr = prefix_child_ptr;
 	}
-	// Should always have a node with metadata.
 	throw InternalException("ART Iterator::LowerBound: Reached node without metadata");
+}
+
+bool Iterator::UpperBound(NodePtr current_ptr, const ARTKey &key, const bool equal) {
+	idx_t depth = 0;
+
+	while (current_ptr.HasMetadata()) {
+		if (depth == key.len) {
+			D_ASSERT(status == GateStatus::GATE_NOT_SET);
+			if (!equal) {
+				return Prev();
+			}
+			FindMaximum(current_ptr);
+			return true;
+		}
+
+		// Stored key ended before key: stored key < key.
+		if (current_ptr.IsAnyLeaf() || current_ptr.GetGateStatus() == GateStatus::GATE_SET) {
+			D_ASSERT(status == GateStatus::GATE_NOT_SET);
+			FindMaximum(current_ptr);
+			return true;
+		}
+
+		D_ASSERT(current_ptr.GetGateStatus() == GateStatus::GATE_NOT_SET);
+		if (current_ptr.GetType() != NType::PREFIX) {
+			auto prev_byte = key[depth];
+			auto child_ptr = current_ptr.GetPrevChildNode(art, prev_byte);
+
+			// All keys in this subtree are greater than key.
+			if (!child_ptr) {
+				return Prev();
+			}
+
+			current_key.Push(prev_byte);
+			nodes.emplace(current_ptr, prev_byte);
+
+			if (prev_byte < key[depth]) {
+				FindMaximum(child_ptr.Get());
+				return true;
+			}
+
+			current_ptr = child_ptr.Get();
+			depth++;
+			continue;
+		}
+
+		uint8_t prefix_count;
+		NodePtr prefix_child_ptr;
+		const auto prefix_offset = current_key.Size();
+		{
+			ConstNodeHandle handle(art, current_ptr);
+			auto data = handle.GetPtr();
+			prefix_count = data[art.PrefixCount()];
+			prefix_child_ptr = ConstPrefixHandle::ChildRef(art, handle);
+
+			for (idx_t i = 0; i < prefix_count; i++) {
+				current_key.Push(data[i]);
+			}
+			nodes.emplace(current_ptr, 0);
+		}
+
+		const auto compare_len = MinValue<idx_t>(prefix_count, key.len - depth);
+		for (idx_t i = 0; i < compare_len; i++) {
+			if (current_key[prefix_offset + i] > key[depth + i]) {
+				return Prev();
+			}
+			if (current_key[prefix_offset + i] < key[depth + i]) {
+				FindMaximum(prefix_child_ptr);
+				return true;
+			}
+		}
+
+		depth += compare_len;
+		if (depth == key.len) {
+			if (!equal) {
+				return Prev();
+			}
+			FindMaximum(prefix_child_ptr);
+			return true;
+		}
+		current_ptr = prefix_child_ptr;
+	}
+	throw InternalException("ART Iterator::UpperBound: Reached node without metadata");
 }
 
 bool Iterator::Next() {
@@ -355,6 +536,40 @@ bool Iterator::Next() {
 	return false;
 }
 
+bool Iterator::Prev() {
+	while (!nodes.empty()) {
+		auto &top = nodes.top();
+		D_ASSERT(!top.node_ptr.IsAnyLeaf());
+
+		if (top.node_ptr.GetType() == NType::PREFIX) {
+			PopNode();
+			continue;
+		}
+
+		if (top.byte == 0) {
+			PopNode();
+			continue;
+		}
+
+		top.byte--;
+		auto child_ptr = top.node_ptr.GetPrevChildNode(art, top.byte);
+		if (!child_ptr) {
+			PopNode();
+			continue;
+		}
+
+		current_key.Pop(1);
+		current_key.Push(top.byte);
+		if (status == GateStatus::GATE_SET) {
+			row_id[nested_depth - 1] = top.byte;
+		}
+
+		FindMaximum(child_ptr.Get());
+		return true;
+	}
+	return false;
+}
+
 void Iterator::PopNode() {
 	auto gate_status = nodes.top().node_ptr.GetGateStatus();
 
@@ -384,6 +599,63 @@ void Iterator::PopNode() {
 	if (gate_status == GateStatus::GATE_SET) {
 		D_ASSERT(status == GateStatus::GATE_SET);
 		status = GateStatus::GATE_NOT_SET;
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// ARTOrderedScanCursor
+//===--------------------------------------------------------------------===//
+
+ARTOrderedScanCursor::ARTOrderedScanCursor(const ART &art_p, const ARTOrderedScanBounds &bounds)
+    : art(art_p), it(art_p), reverse(bounds.reverse) {
+	IndexLock lock(art);
+	if (!art.root_ptr.HasMetadata()) {
+		exhausted = true;
+		return;
+	}
+	if (!reverse) {
+		stop_bound = bounds.upper_bound;
+		stop_inclusive = bounds.upper_inclusive;
+		if (bounds.lower_bound.Empty()) {
+			it.FindMinimum(art.root_ptr);
+		} else if (!it.LowerBound(art.root_ptr, bounds.lower_bound, bounds.lower_inclusive)) {
+			exhausted = true;
+		}
+	} else {
+		stop_bound = bounds.lower_bound;
+		stop_inclusive = bounds.lower_inclusive;
+		if (bounds.upper_bound.Empty()) {
+			it.FindMaximum(art.root_ptr);
+		} else if (!it.UpperBound(art.root_ptr, bounds.upper_bound, bounds.upper_inclusive)) {
+			exhausted = true;
+		}
+	}
+}
+
+void ARTOrderedScanCursor::NextBatch(unsafe_vector<row_t> &row_ids, idx_t max_count) {
+	if (exhausted || max_count == 0) {
+		return;
+	}
+	IndexLock lock(art);
+	OrderedRowIdOutput output(row_ids, row_ids.size() + max_count);
+	const auto progress = reverse ? it.ScanReverse(stop_bound, output, stop_inclusive)
+	                              : it.Scan(stop_bound, output, stop_inclusive);
+	if (progress == ARTScanProgress::COMPLETED) {
+		exhausted = true;
+	}
+}
+
+void ARTOrderedScanCursor::NextBatchWithKeys(ArenaAllocator &arena, unsafe_vector<ARTKey> &keys,
+                                             unsafe_vector<row_t> &row_ids, idx_t max_count) {
+	if (exhausted || max_count == 0) {
+		return;
+	}
+	IndexLock lock(art);
+	OrderedKeyRowIdOutput output(arena, keys, row_ids, row_ids.size() + max_count);
+	const auto progress = reverse ? it.ScanReverse(stop_bound, output, stop_inclusive)
+	                              : it.Scan(stop_bound, output, stop_inclusive);
+	if (progress == ARTScanProgress::COMPLETED) {
+		exhausted = true;
 	}
 }
 

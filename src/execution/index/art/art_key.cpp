@@ -155,6 +155,45 @@ bool ARTKey::operator==(const ARTKey &key) const {
 	return true;
 }
 
+ARTKey ARTKey::CreateARTKeyFromValue(ArenaAllocator &allocator, const Value &value, StorageVersion storage_version) {
+	return EncodeValueKey([&](idx_t new_len) { return allocator.Allocate(new_len); }, value, storage_version);
+}
+
+int ARTKey::Compare(const ARTKey &lhs, const ARTKey &rhs) {
+	const auto min_len = MinValue(lhs.len, rhs.len);
+	for (idx_t i = 0; i < min_len; i++) {
+		if (lhs.data[i] < rhs.data[i]) {
+			return -1;
+		}
+		if (lhs.data[i] > rhs.data[i]) {
+			return 1;
+		}
+	}
+	if (lhs.len < rhs.len) {
+		return -1;
+	}
+	if (lhs.len > rhs.len) {
+		return 1;
+	}
+	return 0;
+}
+
+int ARTKey::ComparePrefix(const ARTKey &key, const ARTKey &prefix) {
+	const auto min_len = MinValue(key.len, prefix.len);
+	for (idx_t i = 0; i < min_len; i++) {
+		if (key.data[i] < prefix.data[i]) {
+			return -1;
+		}
+		if (key.data[i] > prefix.data[i]) {
+			return 1;
+		}
+	}
+	if (key.len < prefix.len) {
+		return -1;
+	}
+	return 0;
+}
+
 void ARTKey::Concat(ArenaAllocator &allocator, const ARTKey &other) {
 	auto compound_data = allocator.Allocate(len + other.len);
 	memcpy(compound_data, data, len);
