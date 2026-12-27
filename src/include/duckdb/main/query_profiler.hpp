@@ -152,6 +152,7 @@ public:
 		return StartTimerInternal(METRIC::Name);
 	}
 	//! Start a timer for a string-keyed metric (use the template overload when possible).
+	DUCKDB_API MetricsTimer StartTimerInternal(const char *key);
 	DUCKDB_API MetricsTimer StartTimerInternal(const string &key);
 
 	DUCKDB_API void StartExplainAnalyze();
@@ -225,7 +226,7 @@ public:
 private:
 	ClientContext &context;
 
-	//! Atomic so inactive flushes can skip acquiring the profiler lock.
+	//! Atomic so inactive calls can skip acquiring the profiler lock.
 	atomic<bool> running;
 	//! Whether StartQuery was called for the current query; only the first call resets the live counters
 	bool query_started;

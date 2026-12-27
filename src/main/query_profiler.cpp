@@ -364,8 +364,18 @@ idx_t QueryProfiler::GetBytesScanned() const {
 	return query_metrics.GetBytesScanned();
 }
 
+MetricsTimer QueryProfiler::StartTimerInternal(const char *key) {
+	if (!IsEnabled()) {
+		return MetricsTimer();
+	}
+	return MetricsTimer(query_metrics, key);
+}
+
 MetricsTimer QueryProfiler::StartTimerInternal(const string &key) {
-	return MetricsTimer(query_metrics, key, IsEnabled());
+	if (!IsEnabled()) {
+		return MetricsTimer();
+	}
+	return MetricsTimer(query_metrics, key);
 }
 
 string QueryProfiler::ToString(const ProfilerPrintFormat &format) const {
@@ -565,6 +575,9 @@ void OperatorProfiler::FinishSource(GlobalSourceState &gstate, LocalSourceState 
 
 void OperatorProfiler::FinishSource(const PhysicalOperator &phys_op, GlobalSourceState &gstate,
                                     LocalSourceState &lstate) {
+	if (!enabled) {
+		return;
+	}
 	if (phys_op.type == PhysicalOperatorType::TABLE_SCAN) {
 		const auto &table_scan = phys_op.Cast<PhysicalTableScan>();
 		auto &scan_metrics = GetOperatorMetrics(phys_op);
@@ -589,6 +602,9 @@ OperatorMetrics &OperatorProfiler::GetOperatorMetrics(const PhysicalOperator &ph
 }
 
 void OperatorProfiler::Flush(const PhysicalOperator &phys_op) {
+	if (!enabled) {
+		return;
+	}
 	auto entry = operator_metrics.find(phys_op);
 	if (entry == operator_metrics.end()) {
 		return;
@@ -648,6 +664,9 @@ void QueryProfiler::SetBlockedTime(const double &blocked_thread_time) {
 }
 
 void QueryProfiler::SetStreamingPeakBufferSize(idx_t peak_bytes) {
+	if (!running.load(std::memory_order_relaxed)) {
+		return;
+	}
 	lock_guard<std::mutex> guard(lock);
 	if (!IsEnabled() || !running) {
 		return;
@@ -1145,6 +1164,9 @@ unique_ptr<ProfilingNode> QueryProfiler::CreateTree(const PhysicalOperator &root
 }
 
 void QueryProfiler::Initialize(const PhysicalOperator &root_op) {
+	if (!running.load(std::memory_order_relaxed)) {
+		return;
+	}
 	lock_guard<std::mutex> guard(lock);
 	if (!IsEnabled() || !running) {
 		return;
