@@ -10,6 +10,9 @@
 namespace duckdb {
 
 void ApplyFunctionalDependencies::VisitLogicalOrder(LogicalOrder &order) {
+	if (order.orders.size() < 2) {
+		return;
+	}
 	result = properties.GetUniqueSets(*order.children[0]);
 	VisitOrderBys(order.orders);
 }
