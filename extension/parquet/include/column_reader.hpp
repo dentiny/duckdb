@@ -124,6 +124,7 @@ public:
 	static void ApplyFilter(Vector &v, const TableFilter &filter, TableFilterState &filter_state, idx_t scan_count,
 	                        SelectionVector &sel, idx_t &approved_tuple_count);
 	virtual void Skip(idx_t num_values);
+	virtual idx_t PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count);
 
 	const ParquetReader &Reader();
 	const LogicalType &Type() const {

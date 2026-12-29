@@ -33,6 +33,12 @@ public:
 			result_mask.SetInvalid(row_idx + result_offset);
 		}
 	}
+
+	void PlainSkip(ByteBuffer &plain_data, uint8_t *defines, idx_t num_values) override {
+		(void)plain_data;
+		(void)defines;
+		(void)num_values;
+	}
 };
 
 } // namespace duckdb

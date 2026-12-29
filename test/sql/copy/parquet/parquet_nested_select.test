@@ -1,0 +1,410 @@
+# name: test/sql/copy/parquet/parquet_nested_select.test
+# description: Test selective decoding of Parquet STRUCT, LIST, and MAP columns under row filters
+# group: [parquet]
+
+require parquet
+
+# Create a dataset spanning multiple 2048-row chunks with NULLs, empty lists,
+# NULL elements, nested structs, maps, and multi-level lists.
+statement ok
+CREATE TABLE src AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i % 7 = 0 THEN NULL
+		ELSE {'a': i, 'b': CASE WHEN i % 5 = 0 THEN NULL ELSE 'val_' || i::VARCHAR || '_' || repeat('x', i % 20) END, 'all_null': NULL::VARCHAR}
+	END AS s,
+	CASE
+		WHEN i % 11 = 0 THEN NULL
+		WHEN i % 13 = 0 THEN []
+		ELSE [CASE WHEN k % 3 = 0 THEN NULL ELSE 'item_' || i::VARCHAR || '_' || k::VARCHAR END FOR k IN range((i % 7) + 1)]
+	END AS l_str,
+	CASE
+		WHEN i % 9 = 0 THEN NULL
+		WHEN i % 10 = 0 THEN []
+		ELSE [CASE WHEN k % 2 = 1 THEN NULL ELSE {'k': k, 'v': 'sv_' || i::VARCHAR || '_' || k::VARCHAR} END FOR k IN range((i % 5) + 1)]
+	END AS l_struct,
+	CASE
+		WHEN i % 8 = 0 THEN NULL
+		WHEN i % 12 = 0 THEN MAP {}
+		ELSE MAP(
+			['k' || k::VARCHAR FOR k IN range((i % 4) + 1)],
+			['mv_' || i::VARCHAR || '_' || k::VARCHAR FOR k IN range((i % 4) + 1)]
+		)
+	END AS m,
+	CASE
+		WHEN i % 6 = 0 THEN NULL
+		ELSE {
+			'tag': 't_' || i::VARCHAR,
+			'nums': CASE WHEN i % 4 = 0 THEN NULL WHEN i % 4 = 1 THEN [] ELSE [i, i + 1, NULL] END
+		}
+	END AS s_with_list,
+	CASE
+		WHEN i % 15 = 0 THEN NULL
+		WHEN i % 17 = 0 THEN []
+		ELSE [
+			CASE
+				WHEN j % 3 = 0 THEN NULL
+				WHEN j % 3 = 1 THEN []
+				ELSE ['n_' || i::VARCHAR || '_' || j::VARCHAR || '_' || k::VARCHAR FOR k IN range((i % 3) + 1)]
+			END
+			FOR j IN range((i % 4) + 1)
+		]
+	END AS nested_l,
+	CASE
+		WHEN i % 19 = 0 THEN NULL
+		ELSE [[[i + a + b FOR b IN range(2)] FOR a IN range((i % 2) + 1)] FOR c IN range((i % 2) + 1)]
+	END AS triple_l
+FROM range(6500) t(i);
+
+statement ok
+COPY src TO '{TEST_DIR}/nested_select_v1.parquet' (FORMAT parquet, PARQUET_VERSION v1);
+
+statement ok
+COPY src TO '{TEST_DIR}/nested_select_v2.parquet' (FORMAT parquet, PARQUET_VERSION v2);
+
+# High-selectivity filter across multiple chunks (hits Select and Skip with filter_count == 0)
+foreach ver v1 v2
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id IN (0, 7, 11, 13, 42, 2047, 2048, 4095, 4096, 6499)
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id IN (0, 7, 11, 13, 42, 2047, 2048, 4095, 4096, 6499)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id IN (0, 7, 11, 13, 42, 2047, 2048, 4095, 4096, 6499)
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id IN (0, 7, 11, 13, 42, 2047, 2048, 4095, 4096, 6499)
+);
+----
+0
+
+# Mix full-pass chunk (0..2047 -> Read with overflow), skipped chunk (2048..4095 -> Skip),
+# and sparse chunk (4096..6499 -> Select consuming overflow and peeking)
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id < 2048 OR (id >= 4096 AND id % 97 = 0)
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id < 2048 OR (id >= 4096 AND id % 97 = 0)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id < 2048 OR (id >= 4096 AND id % 97 = 0)
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id < 2048 OR (id >= 4096 AND id % 97 = 0)
+);
+----
+0
+
+# Secondary filter on nested columns (ColumnReader::Filter -> Select -> ApplyFilter)
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id % 50 = 0 AND s IS NOT NULL AND l_str IS NOT NULL
+	EXCEPT
+	SELECT id, s, l_str, l_struct
+	FROM src
+	WHERE id % 50 = 0 AND s IS NOT NULL AND l_str IS NOT NULL
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct
+	FROM src
+	WHERE id % 50 = 0 AND s IS NOT NULL AND l_str IS NOT NULL
+	EXCEPT
+	SELECT id, s, l_str, l_struct
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id % 50 = 0 AND s IS NOT NULL AND l_str IS NOT NULL
+);
+----
+0
+
+# Skip leading chunks followed by a full-pass tail Read (exercises pending_skips in GroupRowsAvailable)
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id >= 6144
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id >= 6144
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id >= 6144
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id >= 6144
+);
+----
+0
+
+# Partial struct projection under selective filter
+query I
+SELECT count(*) FROM (
+	SELECT id, s.b, s.all_null
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id % 101 = 0
+	EXCEPT
+	SELECT id, s.b, s.all_null
+	FROM src
+	WHERE id % 101 = 0
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s.b, s.all_null
+	FROM src
+	WHERE id % 101 = 0
+	EXCEPT
+	SELECT id, s.b, s.all_null
+	FROM read_parquet('{TEST_DIR}/nested_select_{ver}.parquet')
+	WHERE id % 101 = 0
+);
+----
+0
+
+endloop
+
+# Large lists (> STANDARD_VECTOR_SIZE = 2048 elements) both selected and skipped
+statement ok
+CREATE TABLE large_lists AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i IN (1, 3, 5) THEN [ 'big_' || i::VARCHAR || '_' || k::VARCHAR FOR k IN range(3000) ]
+		WHEN i = 2 THEN NULL
+		WHEN i = 4 THEN []
+		ELSE [ 'small_' || i::VARCHAR ]
+	END AS big_l,
+	CASE
+		WHEN i IN (1, 3) THEN [ {'a': k, 'b': 'txt_' || k::VARCHAR} FOR k IN range(2500) ]
+		ELSE [ {'a': i, 'b': 'one'} ]
+	END AS big_ls,
+	CASE
+		WHEN i IN (1, 3) THEN [ [k FOR k IN range(2200)] ]
+		ELSE [ [i] ]
+	END AS big_nested
+FROM range(8) t(i);
+
+statement ok
+COPY large_lists TO '{TEST_DIR}/large_lists.parquet' (FORMAT parquet);
+
+# Skip row 1 (3000 elements), select row 3 (3000 elements), skip row 5 (3000 elements), select row 6
+query IITTI
+SELECT id, len(big_l), big_l[1], big_l[3000], len(big_ls)
+FROM read_parquet('{TEST_DIR}/large_lists.parquet')
+WHERE id IN (2, 3, 4, 6)
+ORDER BY id;
+----
+2	NULL	NULL	NULL	1
+3	3000	big_3_0	big_3_2999	2500
+4	0	NULL	NULL	1
+6	1	small_6	NULL	1
+
+query IIII
+SELECT id, len(big_nested), len(big_nested[1]), big_nested[1][2200]
+FROM read_parquet('{TEST_DIR}/large_lists.parquet')
+WHERE id IN (0, 3, 7)
+ORDER BY id;
+----
+0	1	1	NULL
+3	1	2200	2199
+7	1	1	NULL
+
+# Struct with all-list children inside a list (exercises StructColumnReader::PeekRepeatLevels fallback)
+statement ok
+CREATE TABLE list_of_list_structs AS
+SELECT
+	i AS id,
+	[{'x': [i, i + 1], 'y': ['a_' || i::VARCHAR]} FOR k IN range((i % 3) + 1)] AS ls
+FROM range(2500) t(i);
+
+statement ok
+COPY list_of_list_structs TO '{TEST_DIR}/list_of_list_structs.parquet' (FORMAT parquet);
+
+query I
+SELECT count(*) FROM (
+	SELECT id, ls FROM read_parquet('{TEST_DIR}/list_of_list_structs.parquet') WHERE id IN (0, 123, 2048, 2499)
+	EXCEPT
+	SELECT id, ls FROM list_of_list_structs WHERE id IN (0, 123, 2048, 2499)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, ls FROM list_of_list_structs WHERE id IN (0, 123, 2048, 2499)
+	EXCEPT
+	SELECT id, ls FROM read_parquet('{TEST_DIR}/list_of_list_structs.parquet') WHERE id IN (0, 123, 2048, 2499)
+);
+----
+0
+
+# Early-row-only selection (exercises early stop + deferred Skip across chunks)
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_v1.parquet')
+	WHERE id IN (0, 4096)
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id IN (0, 4096)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM src
+	WHERE id IN (0, 4096)
+	EXCEPT
+	SELECT id, s, l_str, l_struct, m, s_with_list, nested_l, triple_l
+	FROM read_parquet('{TEST_DIR}/nested_select_v1.parquet')
+	WHERE id IN (0, 4096)
+);
+----
+0
+
+# LIST<SQLNULL> (exercises NullColumnReader::PlainSkip) and fixed-size ARRAY / STRUCT<ARRAY, INT>
+statement ok
+CREATE TABLE special_nested AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i % 5 = 0 THEN NULL
+		WHEN i % 7 = 0 THEN []
+		ELSE [NULL FOR k IN range((i % 4) + 1)]
+	END AS l_null,
+	CASE WHEN i % 6 = 0 THEN NULL ELSE [i, i + 1, i + 2]::INT[3] END AS arr,
+	CASE
+		WHEN i % 8 = 0 THEN NULL
+		ELSE {'a': [i, i + 1]::INT[2], 'b': 's_' || i::VARCHAR}
+	END AS s_arr
+FROM range(3000) t(i);
+
+statement ok
+COPY special_nested TO '{TEST_DIR}/special_nested.parquet' (FORMAT parquet);
+
+query I
+SELECT count(*) FROM (
+	SELECT id, l_null, arr, s_arr FROM read_parquet('{TEST_DIR}/special_nested.parquet') WHERE id IN (0, 1, 5, 7, 2048, 2999)
+	EXCEPT
+	SELECT id, l_null, arr, s_arr FROM special_nested WHERE id IN (0, 1, 5, 7, 2048, 2999)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, l_null, arr, s_arr FROM special_nested WHERE id IN (0, 1, 5, 7, 2048, 2999)
+	EXCEPT
+	SELECT id, l_null, arr, s_arr FROM read_parquet('{TEST_DIR}/special_nested.parquet') WHERE id IN (0, 1, 5, 7, 2048, 2999)
+);
+----
+0
+
+# Asymmetric LIST<STRUCT<a LIST<INT>, b LIST<VARCHAR>>> where one child list exceeds 2048 elements
+statement ok
+CREATE TABLE asym_list_struct AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i IN (1, 3) THEN [{'a': [k FOR k IN range(2500)], 'b': ['only_one']}]
+		WHEN i = 2 THEN NULL
+		ELSE [{'a': [i], 'b': ['x_' || i::VARCHAR, 'y_' || i::VARCHAR]}]
+	END AS ls
+FROM range(6) t(i);
+
+statement ok
+COPY asym_list_struct TO '{TEST_DIR}/asym_list_struct.parquet' (FORMAT parquet);
+
+query IIIIT
+SELECT id, len(ls), len(ls[1].a), ls[1].a[2500], ls[1].b[1]
+FROM read_parquet('{TEST_DIR}/asym_list_struct.parquet')
+WHERE id IN (0, 2, 3, 5)
+ORDER BY id;
+----
+0	1	1	NULL	x_0
+2	NULL	NULL	NULL	NULL
+3	1	2500	2499	only_one
+5	1	1	NULL	x_5
+
+# LIST<VARIANT> (exercises VariantColumnReader::PeekRepeatLevels under selective filter)
+statement ok
+CREATE TABLE list_variant AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i % 5 = 0 THEN NULL
+		WHEN i % 7 = 0 THEN []::VARIANT[]
+		ELSE [
+			CASE
+				WHEN k % 3 = 0 THEN NULL::VARIANT
+				WHEN k % 3 = 1 THEN (i + k)::VARIANT
+				ELSE ('v_' || i::VARCHAR || '_' || k::VARCHAR)::VARIANT
+			END
+			FOR k IN range((i % 4) + 1)
+		]
+	END AS lv
+FROM range(3000) t(i);
+
+statement ok
+COPY list_variant TO '{TEST_DIR}/list_variant.parquet' (FORMAT parquet);
+
+query I
+SELECT count(*) FROM (
+	SELECT id, lv::VARCHAR FROM read_parquet('{TEST_DIR}/list_variant.parquet') WHERE id IN (0, 1, 5, 7, 2048, 2999)
+	EXCEPT
+	SELECT id, lv::VARCHAR FROM list_variant WHERE id IN (0, 1, 5, 7, 2048, 2999)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT id, lv::VARCHAR FROM list_variant WHERE id IN (0, 1, 5, 7, 2048, 2999)
+	EXCEPT
+	SELECT id, lv::VARCHAR FROM read_parquet('{TEST_DIR}/list_variant.parquet') WHERE id IN (0, 1, 5, 7, 2048, 2999)
+);
+----
+0

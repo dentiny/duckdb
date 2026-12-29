@@ -24,6 +24,9 @@ public:
 	ColumnReader &GetChildReader();
 
 	idx_t Read(ColumnReaderInput &input, Vector &result) override;
+	void Select(ColumnReaderInput &input, Vector &result, const SelectionVector &sel,
+	            idx_t approved_tuple_count) override;
+	idx_t PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count) override;
 
 	void ApplyPendingSkips(data_ptr_t define_out, data_ptr_t repeat_out) override;
 
@@ -44,9 +47,8 @@ public:
 		child_column_reader->RegisterPrefetch(transport, allow_merge);
 	}
 
-protected:
-	template <class OP>
-	idx_t ReadInternal(ColumnReaderInput &input, optional_ptr<Vector> result_out);
+private:
+	void ConsumeOverflow(idx_t consumed_count);
 
 private:
 	unique_ptr<ColumnReader> child_column_reader;
@@ -57,6 +59,9 @@ private:
 
 	VectorCache read_cache;
 	Vector read_vector;
+
+	SelectionVector child_sel;
+	SelectionVector append_sel;
 
 	idx_t overflow_child_count;
 };

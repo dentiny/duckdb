@@ -115,6 +115,49 @@ idx_t StructColumnReader::Read(ColumnReaderInput &input, Vector &result) {
 	return read_count.GetIndex();
 }
 
+void StructColumnReader::Select(ColumnReaderInput &input, Vector &result, const SelectionVector &sel,
+                                idx_t approved_tuple_count) {
+	if (approved_tuple_count == 0) {
+		Skip(input.num_values);
+		ConstantVector::SetNull(result, count_t(input.num_values));
+		return;
+	}
+	if (approved_tuple_count == input.num_values) {
+		ColumnReader::Select(input, result, sel, approved_tuple_count);
+		return;
+	}
+	auto &struct_entries = StructVector::GetEntries(result);
+	D_ASSERT(StructType::GetChildTypes(Type()).size() == struct_entries.size());
+
+	if (pending_skips > 0) {
+		throw InternalException("StructColumnReader cannot have pending skips");
+	}
+	auto &num_values = input.num_values;
+	auto &define_out = input.define_out;
+	auto &repeat_out = input.repeat_out;
+
+	std::fill_n(define_out, num_values, MaxDefine());
+
+	for (idx_t i = 0; i < child_readers.size(); i++) {
+		auto &child = child_readers[i];
+		auto &target_vector = struct_entries[i];
+		if (!child) {
+			ConstantVector::SetNull(target_vector, count_t(num_values));
+			continue;
+		}
+		ColumnReaderInput child_input(num_values, define_out, repeat_out);
+		child->Select(child_input, target_vector, sel, approved_tuple_count);
+	}
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < approved_tuple_count; i++) {
+		auto row_idx = sel.get_index(i);
+		if (define_out[row_idx] < MaxDefine()) {
+			validity.SetInvalid(row_idx);
+		}
+	}
+	FlatVector::SetSize(result, count_t(num_values));
+}
+
 void StructColumnReader::Skip(idx_t num_values) {
 	for (auto &child : child_readers) {
 		if (!child) {
@@ -169,22 +212,26 @@ static bool TypeHasExactRowCount(const LogicalType &type) {
 	}
 }
 
-idx_t StructColumnReader::GroupRowsAvailable() {
+static ColumnReader &GetPrimaryChildReader(const vector<unique_ptr<ColumnReader>> &child_readers) {
 	for (auto &child : child_readers) {
-		if (!child) {
-			continue;
-		}
-		if (TypeHasExactRowCount(child->Type())) {
-			return child->GroupRowsAvailable();
+		if (child && TypeHasExactRowCount(child->Type())) {
+			return *child;
 		}
 	}
 	for (auto &child : child_readers) {
-		if (!child) {
-			continue;
+		if (child) {
+			return *child;
 		}
-		return child->GroupRowsAvailable();
 	}
 	throw InternalException("No projected columns in struct?");
+}
+
+idx_t StructColumnReader::GroupRowsAvailable() {
+	return GetPrimaryChildReader(child_readers).GroupRowsAvailable();
+}
+
+idx_t StructColumnReader::PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count) {
+	return GetPrimaryChildReader(child_readers).PeekRepeatLevels(repeat_out, max_count);
 }
 
 } // namespace duckdb

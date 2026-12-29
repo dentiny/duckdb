@@ -378,7 +378,7 @@ idx_t ColumnReader::FileOffset() const {
 }
 
 idx_t ColumnReader::GroupRowsAvailable() {
-	return group_rows_available;
+	return group_rows_available > pending_skips ? group_rows_available - pending_skips : 0;
 }
 
 bool ColumnReader::AllValuesAreNull() const {
@@ -1077,15 +1077,22 @@ void ColumnReader::DirectSelect(ColumnReaderInput &input, Vector &result, const 
 	if (!page_is_filtered_out && read_now == to_read && (encoding == ColumnEncoding::PLAIN || select_delta_lengths)) {
 		BlockPinGuard pin_guard(*this);
 		const auto all_valid = PrepareRead(read_now, define_out, repeat_out, 0);
-		const auto define_ptr = all_valid ? nullptr : static_cast<uint8_t *>(define_out);
-		if (select_delta_lengths) {
-			delta_length_byte_array_decoder.Select(block, define_ptr, read_now, result, sel, approved_tuple_count);
+		if (!IsRoot() && AllValuesAreNull()) {
+			ConstantVector::SetNull(result, count_t(read_now));
 		} else {
-			PlainSelect(block, define_ptr, read_now, result, sel, approved_tuple_count);
+			const auto define_ptr = all_valid ? nullptr : static_cast<uint8_t *>(define_out);
+			if (select_delta_lengths) {
+				delta_length_byte_array_decoder.Select(block, define_ptr, read_now, result, sel, approved_tuple_count);
+			} else {
+				PlainSelect(block, define_ptr, read_now, result, sel, approved_tuple_count);
+			}
 		}
 
 		page_rows_available -= read_now;
 		FinishRead(to_read);
+		if (result.GetVectorType() == VectorType::FLAT_VECTOR) {
+			FlatVector::SetSize(result, count_t(num_values));
+		}
 		return;
 	}
 	// fallback to regular read + filter
@@ -1147,6 +1154,28 @@ void ColumnReader::ApplyFilter(Vector &v, const TableFilter &filter, TableFilter
 
 void ColumnReader::Skip(idx_t num_values) {
 	pending_skips += num_values;
+}
+
+idx_t ColumnReader::PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count) {
+	if (!HasRepeats()) {
+		throw InternalException("PeekRepeatLevels called on a non-repeated column");
+	}
+	if (pending_skips > 0) {
+		ApplyPendingSkips(nullptr, nullptr);
+	}
+	auto to_peek = MinValue<idx_t>(max_count, GroupRowsAvailable());
+	if (to_peek == 0) {
+		return 0;
+	}
+	BeginRead(nullptr, nullptr);
+	auto read_now = ReadPageHeaders(to_peek);
+	FinishRead(0);
+	D_ASSERT(!page_is_filtered_out);
+	BlockPinGuard pin_guard(*this);
+	D_ASSERT(repeated_decoder);
+	RleBpDecoder repeat_copy = *repeated_decoder;
+	repeat_copy.GetBatch<uint8_t>(repeat_out, NumericCast<uint32_t>(read_now));
+	return read_now;
 }
 
 void ColumnReader::ApplyPendingSkips(data_ptr_t define_out, data_ptr_t repeat_out) {

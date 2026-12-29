@@ -215,6 +215,10 @@ void VariantColumnReader::Skip(idx_t num_values) {
 	}
 }
 
+idx_t VariantColumnReader::PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count) {
+	return child_readers[metadata_reader_idx]->PeekRepeatLevels(repeat_out, max_count);
+}
+
 void VariantColumnReader::RegisterPrefetch(ThriftFileTransport &transport, bool allow_merge) {
 	for (auto &child : child_readers) {
 		if (!child) {

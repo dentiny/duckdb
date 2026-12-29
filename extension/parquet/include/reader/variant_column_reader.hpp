@@ -43,6 +43,7 @@ public:
 	unique_ptr<BaseStatistics> Stats(idx_t row_group_idx_p, const duckdb_parquet::ColumnChunkList &columns) override;
 
 	void Skip(idx_t num_values) override;
+	idx_t PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count) override;
 	idx_t GroupRowsAvailable() override;
 	void Convert(Vector &metadata, Vector &group, Vector &result, idx_t count);
 	void PrepareChunk(DataChunk &chunk, idx_t &capacity, const vector<LogicalType> &types, idx_t count);

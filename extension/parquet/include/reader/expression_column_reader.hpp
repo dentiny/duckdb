@@ -68,6 +68,9 @@ public:
 	            idx_t approved_tuple_count) override;
 
 	void Skip(idx_t num_values) override;
+	idx_t PeekRepeatLevels(uint8_t *repeat_out, idx_t max_count) override {
+		return child_readers[0]->PeekRepeatLevels(repeat_out, max_count);
+	}
 	idx_t GroupRowsAvailable() override;
 
 	void GatherColumnChunks(unordered_set<idx_t> &column_chunks) override {
