@@ -25,7 +25,10 @@ struct UndoBufferPointer;
 struct CommitInfo;
 
 struct UndoBufferProperties {
+	//! Estimated total uncheckpointed size (WAL writes plus local append index memory) for auto-checkpointing
 	idx_t estimated_size = 0;
+	//! Estimated bytes written to the WAL by this transaction
+	idx_t estimated_wal_size = 0;
 	bool has_updates = false;
 	bool has_deletes = false;
 	bool has_catalog_changes = false;

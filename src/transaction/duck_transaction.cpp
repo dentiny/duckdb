@@ -173,7 +173,9 @@ bool DuckTransaction::ChangesMade() {
 
 UndoBufferProperties DuckTransaction::GetUndoProperties() {
 	auto properties = undo_buffer.GetProperties();
-	properties.estimated_size += storage->EstimatedSize();
+	auto local_size = storage->EstimatedSize();
+	properties.estimated_size += local_size.TotalSize();
+	properties.estimated_wal_size += local_size.wal_size;
 	return properties;
 }
 

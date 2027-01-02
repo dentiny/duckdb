@@ -455,7 +455,7 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 		// while later concurrent commits will not be
 		// this can cause undefined state, as those commits were made assuming this one was already committed
 		// we must write the WAL if an unbound index has buffered replays: the checkpoint may be skipped
-		if (undo_properties.estimated_size >= Settings::Get<AutoCheckpointSkipWalThresholdSetting>(context) &&
+		if (undo_properties.estimated_wal_size >= Settings::Get<AutoCheckpointSkipWalThresholdSetting>(context) &&
 		    !db.GetStorageManager().HasBufferedIndexReplays()) {
 			skip_wal_write_due_to_checkpoint = true;
 		}

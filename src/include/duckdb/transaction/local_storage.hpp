@@ -51,6 +51,17 @@ struct LocalStorageIndexes {
 	TableIndexList delete_indexes;
 };
 
+struct LocalStorageSize {
+	//! Estimated bytes written to the WAL for appended rows.
+	idx_t wal_size = 0;
+	//! Estimated in-memory size of transaction-local append indexes (not written to the WAL).
+	idx_t index_size = 0;
+
+	idx_t TotalSize() const {
+		return wal_size + index_size;
+	}
+};
+
 class LocalTableStorage : public enable_shared_from_this<LocalTableStorage> {
 public:
 	// Create a new LocalTableStorage
@@ -120,7 +131,7 @@ public:
 	//! Whether this storage holds optimistically written (flushed) row groups
 	bool HasFlushedRowGroups() const;
 	void Rollback();
-	idx_t EstimatedSize() const;
+	LocalStorageSize EstimatedSize() const;
 
 	//! Appends to the table's indexes at commit. A returned error means the indexes were restored.
 	ErrorData AppendToIndexes(DuckTransaction &transaction, TableAppendState &append_state);
@@ -175,7 +186,7 @@ public:
 	//! The storage of the table an ALTER replaces. A table without one is rejected right away, so that no storage of
 	//! the old version appears before ReplaceEntry. Throws if an ALTER of the transaction replaced the table already
 	shared_ptr<LocalTableStorage> GetStorageForAlter(const DataTable &old_table);
-	idx_t EstimatedSize() const;
+	LocalStorageSize EstimatedSize() const;
 	bool IsEmpty() const;
 	void InsertEntry(DataTable &table, shared_ptr<LocalTableStorage> entry);
 	//! The lock a new constraint index is published under and a constraint-adding ALTER replaces the table under
@@ -255,7 +266,7 @@ public:
 	void Rollback();
 
 	bool ChangesMade() noexcept;
-	idx_t EstimatedSize();
+	LocalStorageSize EstimatedSize();
 
 	void DropTable(DataTable &table);
 	bool Find(DataTable &table);

@@ -110,7 +110,7 @@ void LocalTableStorage::InitializeScan(Context &scan_context, CollectionScanStat
 	collection.InitializeScan(scan_context, state, state.GetColumnIds(), table_filters.get());
 }
 
-idx_t LocalTableStorage::EstimatedSize() const {
+LocalStorageSize LocalTableStorage::EstimatedSize() const {
 	// count the appended rows
 	auto &collection = *row_groups->collection;
 	idx_t data_size = 0;
@@ -135,8 +135,7 @@ idx_t LocalTableStorage::EstimatedSize() const {
 		data_size = appended_rows * row_size;
 	}
 
-	// return the size of the appended rows and the index size
-	return data_size + GetAppendIndexes().GetInMemorySize();
+	return {data_size, GetAppendIndexes().GetInMemorySize()};
 }
 
 void LocalTableStorage::WriteNewRowGroup(Context &context, idx_t flushed_row_group_idx) {
@@ -462,11 +461,13 @@ vector<shared_ptr<LocalTableStorage>> LocalTableManager::GetEntries() const {
 	return result;
 }
 
-idx_t LocalTableManager::EstimatedSize() const {
+LocalStorageSize LocalTableManager::EstimatedSize() const {
 	lock_guard<mutex> l(table_storage_lock);
-	idx_t estimated_size = 0;
+	LocalStorageSize estimated_size;
 	for (auto &storage : table_storage) {
-		estimated_size += storage.second->EstimatedSize();
+		auto table_size = storage.second->EstimatedSize();
+		estimated_size.wal_size += table_size.wal_size;
+		estimated_size.index_size += table_size.index_size;
 	}
 	return estimated_size;
 }
@@ -721,7 +722,7 @@ bool LocalStorage::Find(DataTable &table) {
 	return table_manager.GetStorage(table) != nullptr;
 }
 
-idx_t LocalStorage::EstimatedSize() {
+LocalStorageSize LocalStorage::EstimatedSize() {
 	return table_manager.EstimatedSize();
 }
 

@@ -158,6 +158,8 @@ UndoBufferProperties UndoBuffer::GetProperties() {
 			break;
 		}
 	});
+	// Undo buffer size (including CREATE INDEX via SerializeToWAL) estimates WAL writes directly
+	properties.estimated_wal_size = properties.estimated_size;
 	return properties;
 }
 
