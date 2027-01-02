@@ -355,18 +355,33 @@ unique_ptr<CatalogEntry> DuckTableEntry::AlterEntry(ClientContext &context, Alte
 		auto &rename_info = table_info.Cast<RenameTableInfo>();
 		auto copied_table = Copy(context);
 		copied_table->name = rename_info.new_table_name;
-		// CHECK constraints can qualify columns with the table name
 		for (auto &constraint : copied_table->Cast<DuckTableEntry>().constraints) {
-			if (constraint->type != ConstraintType::CHECK) {
-				continue;
+			switch (constraint->type) {
+			case ConstraintType::CHECK: {
+				// CHECK constraints can qualify columns with the table name
+				auto &check = constraint->Cast<CheckConstraint>();
+				ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
+				    *check.expression, [&](ColumnRefExpression &colref) {
+					    if (ColumnNameIndex(colref, name) == 1) {
+						    colref.ColumnNamesMutable()[0] = rename_info.new_table_name;
+					    }
+				    });
+				break;
 			}
-			auto &check = constraint->Cast<CheckConstraint>();
-			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
-			    *check.expression, [&](ColumnRefExpression &colref) {
-				    if (ColumnNameIndex(colref, name) == 1) {
-					    colref.ColumnNamesMutable()[0] = rename_info.new_table_name;
-				    }
-			    });
+			case ConstraintType::FOREIGN_KEY: {
+				// Self-referencing foreign keys store the table's own name
+				auto &fk = constraint->Cast<ForeignKeyConstraint>();
+				if (fk.info.type == ForeignKeyType::FK_TYPE_SELF_REFERENCE_TABLE) {
+					fk.info.table = rename_info.new_table_name;
+					if (!fk.referenced_table.Path().empty()) {
+						fk.referenced_table = fk.referenced_table.WithName(rename_info.new_table_name);
+					}
+				}
+				break;
+			}
+			default:
+				break;
+			}
 		}
 		return copied_table;
 	}

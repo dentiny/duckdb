@@ -1,0 +1,199 @@
+# name: test/sql/constraints/foreignkey/test_fk_self_reference_rename.test
+# description: Test ALTER TABLE ... RENAME TO on tables with self-referencing foreign keys
+# group: [foreignkey]
+
+load {TEST_DIR}/fk_self_reference_rename.db
+
+statement ok
+SET checkpoint_on_shutdown = false;
+
+statement ok
+SET checkpoint_threshold = '1TB';
+
+# Basic self-referencing foreign key rename
+statement ok
+CREATE TABLE sr(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES sr(id));
+
+statement ok
+INSERT INTO sr VALUES (1, NULL);
+
+statement ok
+ALTER TABLE sr RENAME TO sr2;
+
+# Valid insert and FK enforcement after rename
+statement ok
+INSERT INTO sr2 VALUES (2, 1);
+
+statement error
+INSERT INTO sr2 VALUES (3, 99);
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+statement error
+DELETE FROM sr2 WHERE id = 1;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+statement error
+UPDATE sr2 SET id = 10 WHERE id = 1;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+statement ok
+UPDATE sr2 SET pid = NULL WHERE id = 2;
+
+statement ok
+DELETE FROM sr2 WHERE id = 1;
+
+query II
+SELECT * FROM sr2 ORDER BY id;
+----
+2	NULL
+
+# Metadata and SQL rendering reflect the new table name
+query II
+SELECT referenced_table, constraint_text
+FROM duckdb_constraints()
+WHERE table_name = 'sr2' AND constraint_type = 'FOREIGN KEY';
+----
+sr2	FOREIGN KEY (pid) REFERENCES sr2(id)
+
+query I
+SELECT sql FROM duckdb_tables() WHERE table_name = 'sr2';
+----
+CREATE TABLE sr2(id INTEGER PRIMARY KEY, pid INTEGER, FOREIGN KEY (pid) REFERENCES sr2(id));
+
+# Chained rename, multiple self-referencing FKs, and CHECK constraint together
+statement ok
+CREATE TABLE multi_sr(
+	id INTEGER PRIMARY KEY,
+	p1 INTEGER REFERENCES multi_sr(id),
+	p2 INTEGER REFERENCES multi_sr(id),
+	CHECK (multi_sr.id > 0)
+);
+
+statement ok
+INSERT INTO multi_sr VALUES (1, NULL, NULL);
+
+statement ok
+ALTER TABLE multi_sr RENAME TO multi_sr2;
+
+statement ok
+ALTER TABLE multi_sr2 RENAME TO multi_sr3;
+
+statement ok
+INSERT INTO multi_sr3 VALUES (2, 1, 1);
+
+statement error
+INSERT INTO multi_sr3 VALUES (3, 1, 99);
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+statement error
+INSERT INTO multi_sr3 VALUES (-1, NULL, NULL);
+----
+<REGEX>:Constraint Error.*CHECK constraint failed.*
+
+# Rollback restores the original table name and self-referencing FK
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+ALTER TABLE sr2 RENAME TO sr_tmp;
+
+statement ok
+INSERT INTO sr_tmp VALUES (3, 2);
+
+statement ok
+ROLLBACK;
+
+statement ok
+INSERT INTO sr2 VALUES (3, 2);
+
+statement error
+DELETE FROM sr2 WHERE id = 2;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+# Non-default schema preserves schema qualification
+statement ok
+CREATE SCHEMA s1;
+
+statement ok
+CREATE TABLE s1.node(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES s1.node(id));
+
+statement ok
+INSERT INTO s1.node VALUES (1, NULL);
+
+statement ok
+ALTER TABLE s1.node RENAME TO node2;
+
+statement ok
+INSERT INTO s1.node2 VALUES (2, 1);
+
+query II
+SELECT referenced_table, constraint_text
+FROM duckdb_constraints()
+WHERE schema_name = 's1' AND table_name = 'node2' AND constraint_type = 'FOREIGN KEY';
+----
+node2	FOREIGN KEY (pid) REFERENCES s1.node2(id)
+
+# WAL replay preserves the rewritten self-referencing FK without checkpointing
+restart
+
+statement ok
+INSERT INTO sr2 VALUES (4, 3);
+
+statement error
+INSERT INTO sr2 VALUES (5, 99);
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+statement error
+DELETE FROM sr2 WHERE id = 3;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+query II
+SELECT referenced_table, constraint_text
+FROM duckdb_constraints()
+WHERE table_name = 'sr2' AND constraint_type = 'FOREIGN KEY';
+----
+sr2	FOREIGN KEY (pid) REFERENCES sr2(id)
+
+statement ok
+INSERT INTO s1.node2 VALUES (3, 2);
+
+statement error
+DELETE FROM s1.node2 WHERE id = 2;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+# Checkpoint and reload preserve the rewritten self-referencing FK
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO sr2 VALUES (5, 4);
+
+statement error
+DELETE FROM sr2 WHERE id = 4;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
+
+query II
+SELECT referenced_table, constraint_text
+FROM duckdb_constraints()
+WHERE table_name = 'sr2' AND constraint_type = 'FOREIGN KEY';
+----
+sr2	FOREIGN KEY (pid) REFERENCES sr2(id)
+
+statement ok
+INSERT INTO multi_sr3 VALUES (3, 2, 1);
+
+statement error
+DELETE FROM multi_sr3 WHERE id = 2;
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint.*
