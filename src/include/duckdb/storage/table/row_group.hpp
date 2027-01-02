@@ -342,6 +342,8 @@ private:
 	bool InitializeScanInternal(CollectionScanState &state, SegmentNode<RowGroup> &node, idx_t vector_offset);
 	//! Advances the scan past the current vector, clearing the prepared state
 	void FinishVector(CollectionScanState &state);
+	//! Advances the scan directly to target_vector_index, skipping the intervening vectors
+	void SkipToVector(CollectionScanState &state, idx_t target_vector_index);
 	void InitializeAppendInternal(RowGroupAppendState &append_state);
 	optional_ptr<RowVersionManager> GetVersionInfo();
 	shared_ptr<RowVersionManager> GetOrCreateVersionInfoPtr();

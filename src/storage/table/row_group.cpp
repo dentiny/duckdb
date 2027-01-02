@@ -689,6 +689,20 @@ void RowGroup::NextVector(CollectionScanState &state) {
 	}
 }
 
+void RowGroup::SkipToVector(CollectionScanState &state, idx_t target_vector_index) {
+	D_ASSERT(target_vector_index > state.vector_index);
+	const idx_t skip_rows = (target_vector_index - state.vector_index) * STANDARD_VECTOR_SIZE;
+	state.vector_index = target_vector_index;
+	state.prepared_vector.Reset();
+	if (state.RemainingAssignmentRows() == 0) {
+		return;
+	}
+	const auto &column_ids = state.GetColumnIds();
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		GetColumn(column_ids[i]).Skip(state.column_scans[i], skip_rows);
+	}
+}
+
 static idx_t SystemRowsSelection(const ScanSamplingInfo &sampling_info, idx_t start_row, idx_t count,
                                  SelectionVector &sel) {
 	auto rate = sampling_info.sample_rate;
@@ -836,28 +850,19 @@ bool RowGroup::CheckZonemapSegments(CollectionScanState &state) {
 			continue;
 		}
 		// checked_end is relative to the row group, as state.vector_index is
-		idx_t target_vector_index;
-		if (checked_end.GetIndex() >= state.max_row_group_row) {
-			// the filter rejects the rest of the scan
-			target_vector_index = (state.max_row_group_row + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE;
-		} else {
-			// the vector that holds checked_end can hold rows the filter accepts
-			target_vector_index = checked_end.GetIndex() / STANDARD_VECTOR_SIZE;
-		}
+		const auto target_vector_index = state.GetRejectedTargetVector(checked_end.GetIndex());
 
 		if (!target_vector_index_max.IsValid() || target_vector_index_max.GetIndex() < target_vector_index) {
 			target_vector_index_max = target_vector_index;
 		}
 	}
 	if (target_vector_index_max.IsValid()) {
-		if (state.vector_index == target_vector_index_max.GetIndex()) {
+		if (target_vector_index_max.GetIndex() <= state.vector_index) {
 			// the rejected rows end inside the current vector, which can hold rows of the next segment
 			// FIXME: the next segments could reject the rest of the vector, which would let the scan skip it
 			return true;
 		}
-		while (state.vector_index < target_vector_index_max.GetIndex()) {
-			NextVector(state);
-		}
+		SkipToVector(state, target_vector_index_max.GetIndex());
 		return false;
 	} else {
 		return true;
@@ -948,6 +953,12 @@ bool RowGroup::PrepareScan(ScanOptions options, CollectionScanState &state) {
 		if (remaining_rows == 0) {
 			// exceeded the amount of rows to scan
 			return false;
+		}
+		if (state.rejected_until_vector > state.vector_index &&
+		    options.update_type != UpdateScanType::DISALLOW_UPDATES) {
+			D_ASSERT(state.CanSkipRejectedVectors());
+			SkipToVector(state, state.rejected_until_vector);
+			continue;
 		}
 		idx_t current_row = state.vector_index * STANDARD_VECTOR_SIZE;
 		idx_t max_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, remaining_rows);

@@ -1,0 +1,136 @@
+# name: test/sql/storage/compression/rle/rle_filter_reject_horizon.test
+# description: Test multi-vector rejection skipping for RLE filters
+# group: [rle]
+
+load {TEST_DIR}/rle_filter_reject_horizon.db
+
+statement ok
+SET force_compression = 'rle'
+
+statement ok
+CREATE TABLE t AS
+SELECT
+	i AS id,
+	((i // 25000) * 2)::INTEGER AS w_id,
+	CASE WHEN i < 40960 THEN 1::INTEGER ELSE 2::INTEGER END AS exact_run,
+	[i % 5, (i + 1) % 5] AS tags,
+	{'a': i, 'b': i % 7} AS st,
+	[i % 3, (i + 1) % 3]::INTEGER[2] AS arr
+FROM range(100000) tbl(i);
+
+statement ok
+CREATE TABLE t_multi_rg AS
+SELECT
+	i AS id,
+	CASE WHEN i < 10 THEN 1::INTEGER WHEN i < 130000 THEN 0::INTEGER ELSE 1::INTEGER END AS w_id
+FROM range(250000) tbl(i);
+
+statement ok
+CHECKPOINT;
+
+query I
+SELECT count(*) > 0 FROM pragma_storage_info('t')
+WHERE column_name = 'w_id' AND compression = 'RLE';
+----
+true
+
+# All runs rejected within the segment zonemap [0, 6] (CanSkipAll path)
+query I
+SELECT count(*) FROM t WHERE w_id = 3;
+----
+0
+
+# Matching run at the start followed by long trailing rejected runs
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id = 0;
+----
+25000	0	24999
+
+# Long leading and trailing rejected runs around a mid-vector matching run (including rowid alignment)
+query IIIII
+SELECT count(*), min(id), max(id), min(rowid), max(rowid) FROM t WHERE w_id = 4;
+----
+25000	50000	74999	50000	74999
+
+# Long leading rejected runs up to the final matching run
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id = 6;
+----
+25000	75000	99999
+
+# Multiple non-adjacent matching runs separated by rejected runs
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id IN (2, 6);
+----
+50000	25000	99999
+
+# Run transition aligned to an exact 2048-row vector boundary (40960 = 20 * 2048)
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE exact_run = 2;
+----
+59040	40960	99999
+
+# Multi-column AND filter with nested LIST, STRUCT, and ARRAY columns staying aligned across skipped vectors
+query IIII
+SELECT
+	count(*),
+	sum(tags[1]),
+	sum(tags[2]),
+	sum(CASE WHEN st.a = id AND arr[1] = id % 3 AND arr[2] = (id + 1) % 3 THEN 1 ELSE 0 END)
+FROM t WHERE w_id = 6 AND exact_run = 2;
+----
+25000	50000	50000	25000
+
+# Multi-column row expression with overflow-checked arithmetic after an RLE filter
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id = 4 AND (id + exact_run > 0);
+----
+25000	50000	74999
+
+# Throwing single-column filter ordered before a barriered RLE filter must still evaluate rejected runs
+statement error
+SELECT count(*) FROM t
+WHERE (CASE WHEN id = 30000 THEN error('rejected_run_error')::INTEGER ELSE 1 END) = 1
+  AND __internal_barrier(w_id = 0);
+----
+rejected_run_error
+
+# System sampling must remain valid when combined with an RLE filter
+query I
+SELECT count(*) BETWEEN 0 AND 25000 FROM t USING SAMPLE SYSTEM (50%) WHERE w_id = 4;
+----
+true
+
+# Trailing rejected run reaching the end of row group 0 must not leak into row group 1
+query III
+SELECT count(*), min(id), max(id) FROM t_multi_rg WHERE w_id = 1;
+----
+120010	0	249999
+
+query III
+SELECT count(*), min(id), max(id) FROM t_multi_rg WHERE w_id = 0;
+----
+129990	10	129999
+
+# Deletes force a non-empty visibility selection vector (sel.IsSet() path)
+statement ok
+DELETE FROM t WHERE id % 2 = 0;
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id = 4;
+----
+12500	50001	74999
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id = 3;
+----
+0	NULL	NULL
+
+# Updates on the filtered column must still be observed
+statement ok
+UPDATE t SET w_id = 4 WHERE id = 11;
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE w_id = 4;
+----
+12501	11	74999

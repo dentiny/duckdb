@@ -1,0 +1,94 @@
+# name: test/sql/storage/compression/dict_fsst/dict_fsst_filter_reject_horizon.test
+# description: Test multi-vector rejection skipping for DICT_FSST filters
+# group: [dict_fsst]
+
+load {TEST_DIR}/dict_fsst_filter_reject_horizon.db readwrite v1.3.0
+
+statement ok
+SET force_compression = 'dict_fsst'
+
+statement ok
+CREATE TABLE s AS
+SELECT
+	i AS id,
+	CASE WHEN i % 10 = 0 THEN NULL ELSE 'val_' || ((i % 4) * 2)::VARCHAR END AS label,
+	[i % 3] AS payload
+FROM range(20000) tbl(i);
+
+statement ok
+CREATE TABLE s2 AS
+SELECT
+	i AS id,
+	CASE WHEN i < 10000 THEN 'alpha_' || (i % 5)::VARCHAR ELSE 'omega_' || (i % 5)::VARCHAR END AS label
+FROM range(20000) tbl(i);
+
+statement ok
+CREATE TABLE s_multi_rg AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i < 122880 THEN 'val_' || ((i % 2) * 2)::VARCHAR
+		ELSE 'val_' || (i % 3)::VARCHAR
+	END AS label,
+	[i % 3] AS payload
+FROM range(130000) tbl(i);
+
+statement ok
+CHECKPOINT;
+
+query I
+SELECT count(*) > 0 FROM pragma_storage_info('s')
+WHERE column_name = 'label' AND segment_type = 'VARCHAR' AND compression = 'DICT_FSST';
+----
+true
+
+# Value inside zonemap ['val_0', 'val_6'] but absent from dictionary (CanSkipAll path)
+query I
+SELECT count(*) FROM s WHERE label = 'val_3';
+----
+0
+
+# Matching values with NULLs and nested LIST column in the same table
+query IIII
+SELECT count(*), min(id), max(id), sum(CASE WHEN payload[1] = id % 3 THEN 1 ELSE 0 END)
+FROM s WHERE label = 'val_2';
+----
+5000	1	19997	5000
+
+query I
+SELECT count(*) FROM s WHERE label = 'val_0';
+----
+4000
+
+# Disjunction matching the NULL dictionary entry must not trigger CanSkipAll
+query I
+SELECT count(*) FROM s WHERE label = 'val_3' OR label IS NULL;
+----
+2000
+
+# Multi-segment / multi-value checks
+query I
+SELECT count(*) FROM s2 WHERE label = 'middle_0';
+----
+0
+
+query III
+SELECT count(*), min(id), max(id) FROM s2 WHERE label = 'omega_2';
+----
+2000	10002	19997
+
+# Row group 0 triggers CanSkipAll inside its zonemap ['val_0', 'val_2'] without leaking into row group 1
+query IIII
+SELECT count(*), min(id), max(id), sum(CASE WHEN payload[1] = id % 3 THEN 1 ELSE 0 END)
+FROM s_multi_rg WHERE label = 'val_1';
+----
+2373	122881	129997	2373
+
+# Updates on the filtered column must still be observed
+statement ok
+UPDATE s SET label = 'val_3' WHERE id = 15;
+
+query III
+SELECT count(*), min(id), max(id) FROM s WHERE label = 'val_3';
+----
+1	15	15

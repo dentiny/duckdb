@@ -268,6 +268,10 @@ public:
 
 	//! Whether or not there is a filter we need to execute for this column currently
 	bool ColumnHasFilters(idx_t col_idx);
+	//! Whether single-column filter rejection horizons can skip future vectors without hiding side effects
+	bool CanSkipRejectedVectors() const {
+		return can_skip_rejected_vectors;
+	}
 
 	//! Resets any SetFilterAlwaysTrue flags
 	void CheckAllFilters();
@@ -302,6 +306,8 @@ private:
 	unsafe_vector<bool> base_column_has_filter;
 	//! The amount of filters that are always true currently
 	idx_t always_true_filters = 0;
+	//! Whether skipping vectors proven rejected by a single-column filter preserves filter side effects
+	bool can_skip_rejected_vectors = true;
 };
 
 enum class VectorPrepareState : uint8_t {
@@ -391,6 +397,8 @@ public:
 	idx_t vector_index;
 	//! The maximum row within the row group
 	idx_t max_row_group_row;
+	//! Row-group-relative vector index up to which a single-column filter has proven all rows are rejected
+	idx_t rejected_until_vector = 0;
 	//! Child column scans
 	unsafe_vector<ColumnScanState> column_scans;
 	//! Row group segment tree we are scanning
@@ -444,6 +452,17 @@ public:
 	                   bool register_assignment = false);
 	//! Rows of the assignment left to scan from the current vector onwards
 	idx_t RemainingAssignmentRows() const;
+	//! Maps a row-group-relative rejected end row to the next vector index that can contain surviving rows
+	idx_t GetRejectedTargetVector(idx_t rejected_end_row) const {
+		if (rejected_end_row >= max_row_group_row) {
+			return (max_row_group_row + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE;
+		}
+		return rejected_end_row / STANDARD_VECTOR_SIZE;
+	}
+	//! Whether single-column filter rejection horizons can skip future vectors for this scan
+	bool CanSkipRejectedVectors();
+	//! Advances the vector horizon up to which a single-column filter has proven all rows are rejected
+	void AdvanceRejectedUntil(idx_t rejected_end_row);
 	//! Initializes the column scans a claim deferred
 	void InitializeColumnScans();
 	//! Initializes a claimed range using its pinned payload, which may predate a checkpoint.

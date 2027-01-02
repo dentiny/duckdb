@@ -724,6 +724,35 @@ void RLESelect(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
 // Filter
 //===--------------------------------------------------------------------===//
 template <class T>
+static void AdvanceRLERejectedUntil(ColumnScanState &state, const RLEScanState<T> &scan_state, idx_t run_count,
+                                    idx_t next_row, array_ptr<const bool> matches) {
+	idx_t entry_pos = scan_state.entry_pos;
+	idx_t position_in_entry = scan_state.position_in_entry;
+	if (entry_pos >= run_count || (position_in_entry > 0 && matches[entry_pos])) {
+		return;
+	}
+	if (!state.parent || !state.parent->CanSkipRejectedVectors()) {
+		return;
+	}
+	idx_t rejected_rows = 0;
+	while (entry_pos < run_count) {
+		const auto run = scan_state.layout.GetValidatedRun(entry_pos);
+		if (run.length > 0) {
+			if (matches[entry_pos]) {
+				break;
+			}
+			D_ASSERT(position_in_entry < run.length);
+			rejected_rows += run.length - position_in_entry;
+		}
+		entry_pos++;
+		position_in_entry = 0;
+	}
+	if (rejected_rows > 0) {
+		state.parent->AdvanceRejectedUntil(next_row + rejected_rows);
+	}
+}
+
+template <class T>
 void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_count, Vector &result, SelectionVector &sel,
                idx_t &sel_count, const TableFilter &filter, TableFilterState &filter_state) {
 	D_ASSERT(sel_count <= vector_count);
@@ -749,6 +778,9 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
 	if (scan_state.filter_cache->CanSkipAll()) {
 		scan_state.SkipInternal(vector_count);
 		sel_count = 0;
+		if (state.parent) {
+			state.parent->AdvanceRejectedUntil(state.current->GetRowStart() + scan_state.segment_count);
+		}
 		return;
 	}
 	const bool use_dictionary = has_dictionary && scan_state.ShouldUseDictionary(vector_count, sel_count);
@@ -762,6 +794,11 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
 	if (CanEmitConstantVector<true>(scan_state.position_in_entry, current_run.length, vector_count)) {
 		scan_state.filter_cache->FilterConstant(scan_state.entry_pos, sel_count);
 		RLEScanConstant<T>(scan_state, current_run, vector_count, result);
+		if (sel_count == 0 || scan_state.position_in_entry == 0) {
+			if (const auto matches = scan_state.filter_cache->GetPureMask()) {
+				AdvanceRLERejectedUntil(state, scan_state, run_count, state.offset_in_column + vector_count, *matches);
+			}
+		}
 		return;
 	}
 	if (!sel.IsSet()) {
@@ -791,6 +828,7 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
 				sel.Initialize(selected_rows);
 			}
 			sel_count = accepted_rows;
+			AdvanceRLERejectedUntil(state, scan_state, run_count, state.offset_in_column + vector_count, *matches);
 			return;
 		}
 		if (scan_state.run_indices.Capacity() < vector_count) {
@@ -854,6 +892,7 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
 			sel.Initialize(selected_rows);
 		}
 		sel_count = accepted_rows;
+		AdvanceRLERejectedUntil(state, scan_state, run_count, state.offset_in_column + vector_count, *matches);
 		return;
 	}
 	if (scan_state.run_indices.Capacity() < vector_count) {

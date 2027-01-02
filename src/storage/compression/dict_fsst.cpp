@@ -238,6 +238,13 @@ static void DictFSSTFilter(ColumnSegment &segment, ColumnScanState &state, idx_t
 			scan_state.filter_cache =
 			    filter_state.CreateCache(scan_state.dictionary->data, scan_state.layout.dict_count);
 		}
+		if (scan_state.filter_cache->CanSkipAll()) {
+			sel_count = 0;
+			if (state.parent) {
+				state.parent->AdvanceRejectedUntil(state.current->GetRowStart() + segment.count.load());
+			}
+			return;
+		}
 		const auto &dict_sel = scan_state.GetSelVec(start, vector_count);
 		scan_state.filter_cache->FilterDictionary(scan_state.dictionary, dict_sel, vector_count, result, sel,
 		                                          sel_count);

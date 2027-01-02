@@ -187,6 +187,11 @@ idx_t ListColumnData::ScanCount(ColumnScanState &state, Vector &result, idx_t co
 }
 
 void ListColumnData::Skip(ColumnScanState &state, idx_t count) {
+	// ScanVector below reads at most STANDARD_VECTOR_SIZE offsets at a time.
+	while (count > STANDARD_VECTOR_SIZE) {
+		Skip(state, STANDARD_VECTOR_SIZE);
+		count -= STANDARD_VECTOR_SIZE;
+	}
 	// skip inside the validity segment
 	validity->Skip(state.child_states[0], count);
 

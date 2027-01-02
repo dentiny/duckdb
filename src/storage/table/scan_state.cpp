@@ -201,6 +201,7 @@ void ScanFilterInfo::Initialize(optional_ptr<ClientContext> context, TableScanIn
 	column_has_filter.clear();
 	base_column_has_filter.clear();
 	always_true_filters = 0;
+	can_skip_rejected_vectors = true;
 	if (!filters) {
 		return;
 	}
@@ -215,6 +216,12 @@ void ScanFilterInfo::Initialize(optional_ptr<ClientContext> context, TableScanIn
 	}
 	filter_list.reserve(filters->ColumnFilterCount());
 	for (auto &entry : filters->ColumnFilters()) {
+		auto &expr_filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "ScanFilterInfo");
+		// A later filter's rejection horizon must not skip vectors ahead of a throwing, volatile, or barriered filter.
+		if (expr_filter.expr->CanThrow() || expr_filter.expr->IsVolatile() ||
+		    ExpressionBarrier::Contains(*expr_filter.expr)) {
+			can_skip_rejected_vectors = false;
+		}
 		filter_list.emplace_back(*context, entry.GetIndex(), column_ids, entry.Filter());
 	}
 	column_has_filter.reserve(column_ids.size());
@@ -438,6 +445,7 @@ optional_ptr<SegmentNode<RowGroup>> CollectionScanState::GetRowGroup() const {
 void CollectionScanState::SetRowGroup(optional_ptr<SegmentNode<RowGroup>> row_group_p) {
 	row_group = row_group_p;
 	pinned_row_group = row_group ? row_group->ReferenceNode() : nullptr;
+	rejected_until_vector = 0;
 }
 
 optional_ptr<SegmentNode<RowGroup>> CollectionScanState::GetNextRowGroup(SegmentNode<RowGroup> &row_group) const {
@@ -567,6 +575,7 @@ bool CollectionScanState::InitializeRowGroupScan(SegmentNode<RowGroup> &node, sh
 	pinned_row_group = std::move(payload);
 	vector_index = vector_offset;
 	max_row_group_row = end_row;
+	rejected_until_vector = 0;
 	if (max_row_group_row == 0) {
 		return false;
 	}
@@ -714,6 +723,20 @@ void TableScanState::ReleasePins() {
 idx_t CollectionScanState::RemainingAssignmentRows() const {
 	const idx_t current_row = vector_index * STANDARD_VECTOR_SIZE;
 	return current_row < max_row_group_row ? max_row_group_row - current_row : 0;
+}
+
+bool CollectionScanState::CanSkipRejectedVectors() {
+	return !GetSamplingInfo().do_system_sample && GetFilterInfo().CanSkipRejectedVectors();
+}
+
+void CollectionScanState::AdvanceRejectedUntil(idx_t rejected_end_row) {
+	if (!CanSkipRejectedVectors()) {
+		return;
+	}
+	const auto target_vector = GetRejectedTargetVector(rejected_end_row);
+	if (target_vector > rejected_until_vector) {
+		rejected_until_vector = target_vector;
+	}
 }
 
 ProjectedScanColumns::ProjectedScanColumns(ClientContext &context, const vector<LogicalType> &types,
