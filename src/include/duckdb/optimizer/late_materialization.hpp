@@ -26,7 +26,7 @@ public:
 	unique_ptr<LogicalOperator> Optimize(unique_ptr<LogicalOperator> op);
 
 private:
-	bool TryLateMaterialization(unique_ptr<LogicalOperator> &op);
+	bool TryLateMaterialization(unique_ptr<LogicalOperator> &op, idx_t limit);
 
 	unique_ptr<LogicalGet> ConstructLHS(LogicalGet &get);
 	vector<ColumnBinding> ConstructRHS(unique_ptr<LogicalOperator> &op);

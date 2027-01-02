@@ -160,7 +160,7 @@ void LateMaterialization::ReplaceExpressionReferences(LogicalOperator &next_op, 
 	    });
 }
 
-bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op) {
+bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op, idx_t limit) {
 	// check if we can benefit from late materialization
 	// we need to see how many columns we require in the pipeline versus how many columns we emit in the scan
 	// for example, in a query like SELECT * FROM tbl ORDER BY ts LIMIT 5, the top-n only needs the "ts" column
@@ -292,23 +292,26 @@ bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op
 		}
 	}
 
-	// we need to re-order again at the end
+	// we need to re-order again at the end unless at most one row can be emitted
 	vector<BoundOrderByNode> final_orders;
 	auto root_type = op->type;
-	if (root_type == LogicalOperatorType::LOGICAL_TOP_N) {
-		// for top-n we need to re-order by the top-n conditions
-		auto &top_n = op->Cast<LogicalTopN>();
-		for (auto &order : top_n.orders) {
-			auto expr = order.expression->Copy();
-			final_orders.emplace_back(order.type, order.null_order, std::move(expr));
-		}
-	} else {
-		// for limit/sample we order by row-id
-		for (idx_t r_idx = 0; r_idx < row_id_columns.size(); r_idx++) {
-			auto &row_id_col = row_id_columns[r_idx];
-			auto row_id_expr =
-			    make_uniq<BoundColumnRefExpression>(row_id_col.name, row_id_col.type, lhs_bindings[r_idx]);
-			final_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, std::move(row_id_expr));
+	const bool needs_order = limit > 1;
+	if (needs_order) {
+		if (root_type == LogicalOperatorType::LOGICAL_TOP_N) {
+			// for top-n we need to re-order by the top-n conditions
+			auto &top_n = op->Cast<LogicalTopN>();
+			for (auto &order : top_n.orders) {
+				auto expr = order.expression->Copy();
+				final_orders.emplace_back(order.type, order.null_order, std::move(expr));
+			}
+		} else {
+			// for limit/sample we order by row-id
+			for (idx_t r_idx = 0; r_idx < row_id_columns.size(); r_idx++) {
+				auto &row_id_col = row_id_columns[r_idx];
+				auto row_id_expr =
+				    make_uniq<BoundColumnRefExpression>(row_id_col.name, row_id_col.type, lhs_bindings[r_idx]);
+				final_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, std::move(row_id_expr));
+			}
 		}
 	}
 
@@ -349,7 +352,14 @@ bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op
 	// push a projection that removes the row id again from the lhs
 	// this is the final projection - so it should have the final table index
 	auto proj_index = final_index;
-	if (root_type == LogicalOperatorType::LOGICAL_TOP_N) {
+	if (!needs_order) {
+		auto proj = make_uniq<LogicalProjection>(proj_index, std::move(final_proj_list));
+		if (join->has_estimated_cardinality) {
+			proj->SetEstimatedCardinality(join->estimated_cardinality);
+		}
+		proj->children.push_back(std::move(join));
+		op = std::move(proj);
+	} else if (root_type == LogicalOperatorType::LOGICAL_TOP_N) {
 		// for top-n we need to order on expressions, so we need to order AFTER the final projection
 		auto proj = make_uniq<LogicalProjection>(proj_index, std::move(final_proj_list));
 		if (join->has_estimated_cardinality) {
@@ -442,7 +452,7 @@ unique_ptr<LogicalOperator> LateMaterialization::Optimize(unique_ptr<LogicalOper
 				break;
 			}
 		}
-		if (TryLateMaterialization(op)) {
+		if (TryLateMaterialization(op, limit_val)) {
 			return op;
 		}
 		break;
@@ -453,7 +463,7 @@ unique_ptr<LogicalOperator> LateMaterialization::Optimize(unique_ptr<LogicalOper
 			break;
 		}
 		// for the top-n we need to visit the order elements
-		if (TryLateMaterialization(op)) {
+		if (TryLateMaterialization(op, top_n.limit)) {
 			return op;
 		}
 		break;
@@ -463,10 +473,11 @@ unique_ptr<LogicalOperator> LateMaterialization::Optimize(unique_ptr<LogicalOper
 		if (sample.sample_options->is_percentage) {
 			break;
 		}
-		if (sample.sample_options->sample_size.GetValue<uint64_t>() > max_row_count) {
+		auto sample_size = sample.sample_options->sample_size.GetValue<uint64_t>();
+		if (sample_size > max_row_count) {
 			break;
 		}
-		if (TryLateMaterialization(op)) {
+		if (TryLateMaterialization(op, sample_size)) {
 			return op;
 		}
 		break;

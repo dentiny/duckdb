@@ -146,3 +146,89 @@ query II
 explain SELECT * FROM test ORDER BY j DESC LIMIT 2;
 ----
 logical_opt	<REGEX>:.*COMPARISON_JOIN.*
+
+# limit > 1 still re-orders after the semi-join
+query II
+explain SELECT * FROM test ORDER BY j DESC LIMIT 2;
+----
+logical_opt	<REGEX>:.*ORDER_BY.*
+
+# limit <= 1 omits the redundant final ORDER_BY
+query II
+explain SELECT * FROM test ORDER BY j DESC LIMIT 1;
+----
+logical_opt	<REGEX>:.*COMPARISON_JOIN.*
+
+query II
+explain SELECT * FROM test ORDER BY j DESC LIMIT 1;
+----
+logical_opt	<!REGEX>:.*ORDER_BY.*
+
+query IIII
+SELECT * FROM test ORDER BY j DESC LIMIT 1;
+----
+9	10	11	-9
+
+# top-n with limit 1 and offset still omits the redundant final ORDER_BY
+query II
+explain SELECT * FROM test ORDER BY j DESC LIMIT 1 OFFSET 2;
+----
+logical_opt	<REGEX>:.*COMPARISON_JOIN.*
+
+query II
+explain SELECT * FROM test ORDER BY j DESC LIMIT 1 OFFSET 2;
+----
+logical_opt	<!REGEX>:.*ORDER_BY.*
+
+query IIII
+SELECT * FROM test ORDER BY j DESC LIMIT 1 OFFSET 2;
+----
+7	08	09	-7
+
+# limit 1 with offset omits the redundant row-id ORDER_BY
+query II
+explain SELECT * FROM test LIMIT 1 OFFSET 2;
+----
+logical_opt	<REGEX>:.*COMPARISON_JOIN.*
+
+query II
+explain SELECT * FROM test LIMIT 1 OFFSET 2;
+----
+logical_opt	<!REGEX>:.*ORDER_BY.*
+
+query IIII
+SELECT * FROM test LIMIT 1 OFFSET 2;
+----
+2	03	04	-2
+
+# sample 1 row omits the redundant row-id ORDER_BY
+query II
+explain SELECT * FROM test USING SAMPLE 1 ROWS;
+----
+logical_opt	<REGEX>:.*COMPARISON_JOIN.*
+
+query II
+explain SELECT * FROM test USING SAMPLE 1 ROWS;
+----
+logical_opt	<!REGEX>:.*ORDER_BY.*
+
+query I
+SELECT count(*) FROM (SELECT * FROM test USING SAMPLE 1 ROWS);
+----
+1
+
+# top-n with intermediate projection and limit 1 omits the redundant final ORDER_BY
+query II
+explain SELECT * FROM (SELECT -i AS i, j, k, -l AS l FROM test) ORDER BY j DESC LIMIT 1;
+----
+logical_opt	<REGEX>:.*COMPARISON_JOIN.*
+
+query II
+explain SELECT * FROM (SELECT -i AS i, j, k, -l AS l FROM test) ORDER BY j DESC LIMIT 1;
+----
+logical_opt	<!REGEX>:.*ORDER_BY.*
+
+query IIII
+SELECT * FROM (SELECT -i AS i, j, k, -l AS l FROM test) ORDER BY j DESC LIMIT 1;
+----
+-9	10	11	9
