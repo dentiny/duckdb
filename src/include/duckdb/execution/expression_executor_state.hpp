@@ -93,6 +93,9 @@ private:
 	buffer_ptr<DictionaryEntry> output_dictionary;
 	//! ID of the input dictionary Vector
 	string current_input_dictionary_id;
+	//! Pending dictionary ID and cumulative rows seen before materializing output_dictionary
+	string pending_dictionary_id;
+	idx_t pending_dictionary_rows = 0;
 };
 
 struct ExpressionExecutorState {

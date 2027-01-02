@@ -273,7 +273,7 @@ bool ExpressionFilterState::TryFilterDictionary(SelectionVector &sel, Vector &ve
 	const auto size = DictionaryVector::DictionarySize(vector);
 	const auto &id = DictionaryVector::DictionaryId(vector);
 	auto &values = DictionaryVector::Child(vector);
-	if (!size.IsValid() || id.empty() || size.GetIndex() >= MAX_DICTIONARY_SIZE_THRESHOLD ||
+	if (!size.IsValid() || id.empty() || size.GetIndex() == 0 || size.GetIndex() >= MAX_DICTIONARY_SIZE_THRESHOLD ||
 	    values.GetVectorType() != VectorType::FLAT_VECTOR) {
 		return false;
 	}
@@ -281,13 +281,23 @@ bool ExpressionFilterState::TryFilterDictionary(SelectionVector &sel, Vector &ve
 		return true;
 	}
 	if (!dictionary_cache || dictionary_id != id) {
-		// Avoid evaluating a large dictionary for only a few selected rows.
-		if (size.GetIndex() > STANDARD_VECTOR_SIZE && approved_tuple_count <= STANDARD_VECTOR_SIZE / 2) {
-			return false;
+		if (approved_tuple_count <= STANDARD_VECTOR_SIZE / 2) {
+			// Defer materializing on selective chunks until cumulative rows reach half the dictionary size.
+			const bool same_pending = pending_dictionary_id == id;
+			const idx_t seen_rows = (same_pending ? pending_dictionary_rows : 0) + approved_tuple_count;
+			if (seen_rows * 2 < size.GetIndex()) {
+				if (!same_pending) {
+					pending_dictionary_id = id;
+				}
+				pending_dictionary_rows = seen_rows;
+				return false;
+			}
 		}
 		auto new_cache = CreateCache(values, size.GetIndex());
 		dictionary_id = id;
 		dictionary_cache = std::move(new_cache);
+		pending_dictionary_id.clear();
+		pending_dictionary_rows = 0;
 	}
 	dictionary_cache->Filter(DictionaryVector::SelVector(vector), sel, approved_tuple_count);
 	return true;

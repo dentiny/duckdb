@@ -53,7 +53,6 @@ ExecuteFunctionState::~ExecuteFunctionState() {
 bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExpression &expr, DataChunk &args,
                                                           ExpressionState &state, Vector &result) {
 	static constexpr idx_t MAX_DICTIONARY_SIZE_THRESHOLD = 20000;
-	static constexpr double CHUNK_FILL_RATIO_THRESHOLD = 0.5;
 
 	if (!input_col_idx.IsValid()) {
 		return false; // This expression is not eligible for dictionary optimization
@@ -72,11 +71,26 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 	}
 
 	const auto input_dictionary_size = input_dictionary_size_opt.GetIndex();
-	if (input_dictionary_size >= MAX_DICTIONARY_SIZE_THRESHOLD) {
-		return false; // Dictionary is too large, bail
+	if (input_dictionary_size == 0 || input_dictionary_size >= MAX_DICTIONARY_SIZE_THRESHOLD) {
+		return false; // Dictionary is empty or too large, bail
 	}
 
 	if (!output_dictionary || current_input_dictionary_id != input_dictionary_id) {
+		if (args.size() == 0) {
+			return false;
+		}
+		if (args.size() <= STANDARD_VECTOR_SIZE / 2) {
+			// Defer materializing on selective chunks until cumulative rows reach half the dictionary size
+			const bool same_pending = pending_dictionary_id == input_dictionary_id;
+			const idx_t seen_rows = (same_pending ? pending_dictionary_rows : 0) + args.size();
+			if (seen_rows * 2 < input_dictionary_size) {
+				if (!same_pending) {
+					pending_dictionary_id = input_dictionary_id;
+				}
+				pending_dictionary_rows = seen_rows;
+				return false;
+			}
+		}
 		// We haven't seen this dictionary before
 		for (idx_t col_idx = 0; col_idx < args.ColumnCount(); col_idx++) {
 			if (col_idx == input_col_idx.GetIndex()) {
@@ -89,13 +103,6 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 				    "Dictionary expression execution of %s: foldable argument %llu is not a constant vector",
 				    expr.Function().GetName(), col_idx);
 			}
-		}
-		const auto chunk_fill_ratio = static_cast<double>(args.size()) / STANDARD_VECTOR_SIZE;
-		if (input_dictionary_size > STANDARD_VECTOR_SIZE && chunk_fill_ratio <= CHUNK_FILL_RATIO_THRESHOLD) {
-			// If the dictionary size is <= STANDARD_VECTOR_SIZE, we always do the optimization
-			// If it's greater, we only do the optimization if the chunk is more than 50% full
-			// This protects the optimization against selective filters
-			return false;
 		}
 
 		// We can do dictionary optimization! Re-initialize
@@ -129,6 +136,8 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 
 		output_dictionary = std::move(new_dictionary);
 		current_input_dictionary_id = input_dictionary_id;
+		pending_dictionary_id.clear();
+		pending_dictionary_rows = 0;
 	}
 
 	// Result references the dictionary
@@ -141,6 +150,8 @@ void ExecuteFunctionState::ResetDictionaryStates() {
 	// Clear the cached dictionary information
 	current_input_dictionary_id.clear();
 	output_dictionary.reset();
+	pending_dictionary_id.clear();
+	pending_dictionary_rows = 0;
 
 	for (const auto &child_state : child_states) {
 		child_state->ResetDictionaryStates();

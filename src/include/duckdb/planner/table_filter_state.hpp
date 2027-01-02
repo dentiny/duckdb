@@ -130,6 +130,8 @@ public:
 
 private:
 	string dictionary_id;
+	string pending_dictionary_id;
+	idx_t pending_dictionary_rows = 0;
 	//! Destroy before the executors, as adaptive caches reference their feedback state.
 	unique_ptr<TableFilterCache> dictionary_cache;
 };
